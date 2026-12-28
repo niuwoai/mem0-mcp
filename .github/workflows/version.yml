@@ -1,0 +1,25 @@
+name: Version consistency
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  version:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Verify gateway, page, documents and release tag
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          version=$(sed -n 's/^VERSION = "\([^"]*\)"$/\1/p' gateway/gateway.py)
+          test -n "$version"
+          grep -Fq "name=\"application-version\" content=\"$version\"" gateway/web_ui.html
+          for doc in PRODUCT_OVERVIEW.md ARCHITECTURE.md CHANGELOG.md; do
+            grep -m1 -E '^#{1,2} .*([0-9]+\.){2}[0-9]+' "$doc" | grep -Fq "$version"
+          done
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            test "$GITHUB_REF_NAME" = "v$version"
+            git merge-base --is-ancestor HEAD "origin/$DEFAULT_BRANCH"
+          fi

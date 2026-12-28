@@ -1,0 +1,5 @@
+# Private Mem0 MCP 0.1.0-rc1; isolated Python 3.11 environment.
+mem0ai==2.2.1
+mcp==1.30.0
+ollama==0.6.1
+uvicorn==0.34.0

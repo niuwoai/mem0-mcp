@@ -1,0 +1,1092 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="application-version" content="0.3.0-rc1" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Mem0 记忆管理台</title>
+  <script src="/vendor/marked.min.js"></script>
+  <script>if (!window.marked || typeof window.marked.parse !== "function") { document.write("<script src=\"https://cdn.jsdelivr.net/npm/marked@12.0.2/marked.min.js\"><\/script>"); }</script>
+  <script src="https://cdn.jsdelivr.net/npm/dompurify@3.2.4/dist/purify.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.min.js"></script>
+  <style>
+    :root {
+      --bg: #f6f7f9;
+      --card: #ffffff;
+      --border: #e5e7eb;
+      --text: #111827;
+      --muted: #6b7280;
+      --primary: #2563eb;
+      --primary-hover: #1d4ed8;
+      --danger: #dc2626;
+      --danger-bg: #fef2f2;
+      --ok: #16a34a;
+      --ok-bg: #f0fdf4;
+      --warn: #d97706;
+      --warn-bg: #fffbeb;
+      --radius: 12px;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Roboto, "PingFang SC", "Hiragino Sans GB", sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.55;
+    }
+    .container {
+      max-width: 920px;
+      margin: 0 auto;
+      padding: 24px 16px 64px;
+    }
+    header {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      margin-bottom: 20px;
+    }
+    h1 {
+      margin: 0;
+      font-size: 22px;
+      font-weight: 700;
+      letter-spacing: -0.02em;
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 12px;
+      font-weight: 500;
+      padding: 4px 10px;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      background: var(--card);
+      color: var(--muted);
+    }
+    .badge.ok { color: var(--ok); background: var(--ok-bg); border-color: #bbf7d0; }
+    .badge.err { color: var(--danger); background: var(--danger-bg); border-color: #fecaca; }
+    .dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: currentColor;
+    }
+    .card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 16px 18px;
+      margin-bottom: 16px;
+      box-shadow: 0 1px 2px rgba(0,0,0,0.03);
+    }
+    .ns-bar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px;
+    }
+    .ns-label {
+      font-size: 13px;
+      color: var(--muted);
+      font-weight: 600;
+      margin-right: 4px;
+    }
+    .ns-pill {
+      padding: 4px 12px;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      background: #f9fafb;
+      color: var(--text);
+      font-size: 13px;
+      cursor: pointer;
+      transition: all 0.12s;
+    }
+    .ns-pill:hover { border-color: #cbd5e1; }
+    .ns-pill.active {
+      background: var(--primary);
+      color: #fff;
+      border-color: var(--primary);
+    }
+    .ns-add {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      margin-left: auto;
+    }
+    input[type="text"], textarea {
+      font: inherit;
+      color: var(--text);
+      background: #fff;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 8px 12px;
+      outline: none;
+      transition: border-color 0.12s, box-shadow 0.12s;
+    }
+    input[type="text"]:focus, textarea:focus {
+      border-color: var(--primary);
+      box-shadow: 0 0 0 3px rgba(37, 99, 235, 0.12);
+    }
+    textarea {
+      width: 100%;
+      min-height: 82px;
+      resize: vertical;
+      font-size: 14px;
+    }
+    button {
+      font: inherit;
+      font-size: 13px;
+      font-weight: 500;
+      padding: 7px 14px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: #fff;
+      color: var(--text);
+      cursor: pointer;
+      transition: all 0.12s;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+    }
+    button:hover:not(:disabled) { background: #f3f4f6; }
+    button:disabled { opacity: 0.55; cursor: not-allowed; }
+    button.primary {
+      background: var(--primary);
+      border-color: var(--primary);
+      color: #fff;
+    }
+    button.primary:hover:not(:disabled) { background: var(--primary-hover); }
+    button.danger {
+      color: var(--danger);
+      border-color: #fecaca;
+      background: #fff;
+    }
+    button.danger:hover:not(:disabled) { background: var(--danger-bg); }
+    button.sm { padding: 4px 10px; font-size: 12px; }
+    .row {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      margin-top: 10px;
+    }
+    .checkbox-label {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 13px;
+      color: var(--muted);
+      cursor: pointer;
+      user-select: none;
+    }
+    .search-row {
+      display: flex;
+      gap: 8px;
+    }
+    .search-row input { flex: 1; font-size: 14px; }
+    .list-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin: 18px 2px 10px;
+      font-size: 13px;
+      color: var(--muted);
+    }
+    .memory-list {
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .mem-card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 14px 16px;
+      transition: border-color 0.12s;
+    }
+    .mem-card:hover { border-color: #cbd5e1; }
+    .mem-text {
+      font-size: 14.5px;
+      white-space: pre-wrap;
+      word-break: break-word;
+      margin-bottom: 10px;
+    }
+    .mem-text.md-body {
+      white-space: normal;
+      line-height: 1.65;
+    }
+    .mem-text.md-body > :first-child { margin-top: 0; }
+    .mem-text.md-body > :last-child { margin-bottom: 0; }
+    .mem-text.md-body h1,
+    .mem-text.md-body h2,
+    .mem-text.md-body h3,
+    .mem-text.md-body h4 {
+      margin: 12px 0 6px;
+      font-weight: 600;
+      line-height: 1.35;
+      color: var(--text);
+    }
+    .mem-text.md-body h1 { font-size: 1.25em; }
+    .mem-text.md-body h2 { font-size: 1.15em; }
+    .mem-text.md-body h3 { font-size: 1.05em; }
+    .mem-text.md-body h4 { font-size: 1em; }
+    .mem-text.md-body p { margin: 0 0 8px; }
+    .mem-text.md-body ul,
+    .mem-text.md-body ol {
+      margin: 4px 0 8px;
+      padding-left: 22px;
+    }
+    .mem-text.md-body li { margin: 2px 0; }
+    .mem-text.md-body blockquote {
+      margin: 8px 0;
+      padding: 4px 12px;
+      border-left: 3px solid var(--border);
+      color: var(--muted);
+      background: #fafafa;
+      border-radius: 0 6px 6px 0;
+    }
+    .mem-text.md-body code {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      font-size: 12.5px;
+      background: #f3f4f6;
+      padding: 1px 5px;
+      border-radius: 4px;
+      color: #1f2937;
+    }
+    .mem-text.md-body pre {
+      margin: 8px 0;
+      padding: 10px 12px;
+      background: #f8fafc;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      overflow-x: auto;
+    }
+    .mem-text.md-body pre code {
+      background: transparent;
+      padding: 0;
+      font-size: 12.5px;
+      white-space: pre;
+      display: block;
+    }
+    .mem-text.md-body hr {
+      border: 0;
+      border-top: 1px solid var(--border);
+      margin: 10px 0;
+    }
+    .mem-text.md-body a {
+      color: var(--primary);
+      text-decoration: underline;
+      text-underline-offset: 2px;
+    }
+    .mem-text.md-body .md-table-wrap {
+      width: 100%;
+      overflow-x: auto;
+      margin: 8px 0;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+    }
+    .mem-text.md-body table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 13px;
+      line-height: 1.5;
+    }
+    .mem-text.md-body th,
+    .mem-text.md-body td {
+      padding: 7px 10px;
+      border-bottom: 1px solid var(--border);
+      border-right: 1px solid var(--border);
+      text-align: left;
+      vertical-align: top;
+      word-break: break-word;
+    }
+    .mem-text.md-body th:last-child,
+    .mem-text.md-body td:last-child { border-right: 0; }
+    .mem-text.md-body tbody tr:last-child td { border-bottom: 0; }
+    .mem-text.md-body thead th {
+      background: #f8fafc;
+      font-weight: 600;
+      white-space: nowrap;
+      color: var(--text);
+    }
+    .mem-text.md-body tbody tr:nth-child(even) {
+      background: #fcfcfd;
+    }
+    .mem-text.md-body .md-mermaid-wrap {
+      margin: 10px 0;
+      padding: 12px;
+      background: #ffffff;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      overflow-x: auto;
+      text-align: center;
+    }
+    .mem-text.md-body .md-mermaid-wrap svg {
+      max-width: 100%;
+      height: auto;
+    }
+    .mem-meta {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      font-size: 12px;
+      color: var(--muted);
+    }
+    .mem-meta-left {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 10px;
+    }
+    .mono {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      font-size: 11px;
+      background: #f3f4f6;
+      padding: 2px 6px;
+      border-radius: 4px;
+      cursor: pointer;
+    }
+    .score {
+      background: #eff6ff;
+      color: #1d4ed8;
+      padding: 2px 7px;
+      border-radius: 999px;
+      font-weight: 600;
+      font-size: 11px;
+    }
+    .mem-actions {
+      display: flex;
+      gap: 6px;
+    }
+    .empty {
+      text-align: center;
+      padding: 40px 16px;
+      color: var(--muted);
+      background: var(--card);
+      border: 1px dashed var(--border);
+      border-radius: var(--radius);
+      font-size: 14px;
+    }
+    .toast {
+      position: fixed;
+      right: 20px;
+      bottom: 20px;
+      max-width: 380px;
+      background: #111827;
+      color: #fff;
+      padding: 10px 14px;
+      border-radius: 10px;
+      font-size: 13px;
+      box-shadow: 0 10px 25px rgba(0,0,0,0.18);
+      opacity: 0;
+      transform: translateY(8px);
+      pointer-events: none;
+      transition: all 0.18s;
+      z-index: 100;
+    }
+    .toast.show { opacity: 1; transform: translateY(0); }
+    .toast.err { background: var(--danger); }
+    .edit-box { margin-bottom: 10px; }
+    .edit-box textarea { min-height: 68px; }
+    #mcpPanel { font-size: 13px; }
+    #mcpPanel > div:last-child, #mcpPanel > div:last-child > div { min-width: 0; }
+    .mcp-row { display: flex; align-items: center; gap: 8px; min-width: 0; }
+    .mcp-row > .primary { min-width: 82px; justify-content: center; height: 38px; }
+    .mcp-field { display: flex; align-items: center; flex: 1; min-width: 0; height: 38px; background: white; border: 1px solid #d5deeb; border-radius: 9px; overflow: hidden; }
+    .mcp-field:focus-within { border-color: var(--primary); box-shadow: 0 0 0 3px #2563eb1c; }
+    #mcpPanel .mcp-field input { flex: 1; min-width: 0; width: 0; height: 100%; padding: 0 12px; color: var(--text); border: 0; outline: 0; box-shadow: none; font: 13px ui-monospace, Menlo, monospace; }
+    #mcpKeyRevealBtn { border: none; border-radius: 6px; margin-right: 4px; color: var(--primary); flex-shrink: 0; }
+    .mcp-label { display: block; font-weight: 600; margin-bottom: 5px; }
+    .mcp-note { margin: 4px 0 8px; font-size: 12px; color: var(--muted); overflow-wrap: anywhere; }
+    .mcp-install { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
+    .mcp-install button { justify-content: space-between; padding: 11px 12px; font-weight: 600; border-color: #d5deeb; }
+    .mcp-install button span { font-weight: 500; color: var(--primary); font-size: 12px; }
+    .mcp-install button:hover:not(:disabled) { background: #eff6ff; border-color: #93b5fa; }
+    #mcpPanel details { border-top: 1px solid var(--border); padding-top: 10px; min-width: 0; }
+    #mcpPanel summary { cursor: pointer; color: var(--primary); font-weight: 500; }
+    #mcpPanel details[open] summary { margin-bottom: 10px; }
+    @media (max-width: 740px) {
+      header { flex-wrap: wrap; gap: 10px; }
+      .mcp-install { grid-template-columns: 1fr; }
+      #mcpPanel { padding: 14px; }
+      .mcp-row > .primary { min-width: 72px; }
+    }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <header>
+      <h1>Mem0 记忆管理台</h1>
+      <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+        <button id="mcpToggleBtn" class="sm" onclick="toggleMcpPanel()">MCP 地址与 API Key</button>
+        <div id="statusBadge" class="badge"><span class="dot"></span><span>检测服务状态...</span></div>
+      </div>
+    </header>
+
+    <div id="mcpPanel" class="card" style="display:none;border-color:#bfdbfe;background:#f8fbff;">
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:10px;flex-wrap:wrap;">
+        <strong style="font-size:14px;">Streamable HTTP MCP 接入信息</strong>
+        <span class="mcp-note">Bearer API Key 鉴权</span>
+      </div>
+      <div style="display:grid;grid-template-columns:minmax(0,1fr);gap:14px;">
+        <div>
+          <label class="mcp-label" for="mcpEndpointInput">MCP 地址</label>
+          <div class="mcp-row">
+            <div class="mcp-field"><input id="mcpEndpointInput" type="text" readonly /></div>
+            <button class="sm primary" onclick="copyMcp(mcpInfo?.endpoint, 'MCP 地址')">复制地址</button>
+          </div>
+        </div>
+        <div>
+          <label class="mcp-label" for="mcpKeyInput">API Key</label>
+          <div class="mcp-row">
+            <div class="mcp-field">
+              <input id="mcpKeyInput" type="password" readonly autocomplete="off" />
+              <button id="mcpKeyRevealBtn" class="sm" onclick="toggleKeyVisibility()">显示</button>
+            </div>
+            <button class="sm primary" onclick="copyMcp(mcpInfo?.api_key, 'API Key')">复制 Key</button>
+          </div>
+        </div>
+        <div>
+          <strong>安装命令 · Bash / Zsh</strong>
+          <p class="mcp-note">复制命令后在终端运行。若提示输入 API Key，请复制上方密钥并粘贴，输入时不会显示。已配置 mem0 时请先检查同名服务。</p>
+          <div class="mcp-install" id="installCommands"></div>
+          <p class="mcp-note">Codex 和 WillDeep 从当前终端启动时生效，新终端需设置 MEM0_MCP_TOKEN。Claude Code 会在用户配置中保存密钥。</p>
+        </div>
+        <details><summary>手动配置与连接测试</summary>
+          <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:6px;gap:8px;flex-wrap:wrap;">
+            <div style="display:flex;gap:6px;flex-wrap:wrap;">
+              <button id="tabJson" class="sm primary" onclick="selectSnippet('json')">通用 MCP JSON</button>
+              <button id="tabToml" class="sm" onclick="selectSnippet('toml')">Willdeep TOML</button>
+              <button id="tabCurl" class="sm" onclick="selectSnippet('curl')">curl 测试</button>
+            </div>
+            <button class="sm" onclick="copySnippet()">复制配置片段</button>
+          </div>
+          <pre id="mcpSnippet" style="margin:0;padding:10px 12px;background:#111827;color:#f3f4f6;border-radius:8px;font-size:12px;overflow-x:auto;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;"></pre>
+        </details>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="ns-bar">
+        <span class="ns-label">Namespace</span>
+        <div id="nsPills" style="display:flex;flex-wrap:wrap;gap:6px;"></div>
+        <div class="ns-add">
+          <input id="customNs" type="text" placeholder="切换/新建 namespace" style="width:168px;padding:5px 10px;font-size:13px;" />
+          <button class="sm" onclick="switchCustomNs()">切换</button>
+        </div>
+      </div>
+    </div>
+
+    <div class="card">
+      <textarea id="newMemoryText" placeholder="输入想记住的内容...（Cmd/Ctrl + Enter 快速提交）"></textarea>
+      <div class="row">
+        <label class="checkbox-label" title="开启后由 LLM 自动提炼原子事实并与旧记忆合并去重（约 3~5 秒）；关闭则直接按原文入库（约 0.5 秒）">
+          <input id="inferToggle" type="checkbox" checked />
+          <span>启用 AI 事实提炼与去重（infer）</span>
+        </label>
+        <div style="display:flex;align-items:center;gap:8px;">
+          <span id="charCount" style="font-size:12px;color:var(--muted);font-variant-numeric:tabular-nums;">0 / 8000</span>
+          <span id="addHint" style="font-size:12px;color:var(--muted);"></span>
+          <button id="addBtn" class="primary" onclick="addMemory()">写入记忆</button>
+        </div>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="search-row">
+        <input id="searchInput" type="text" placeholder="语义检索记忆（例如：咖啡偏好、服务器配置...）" />
+        <button id="searchBtn" class="primary" onclick="searchMemories()">语义搜索</button>
+        <button id="clearSearchBtn" onclick="clearSearch()" style="display:none;">清除</button>
+      </div>
+    </div>
+
+    <div class="list-header">
+      <span id="listTitle">加载中...</span>
+      <button class="sm" onclick="refreshCurrent()">刷新</button>
+    </div>
+
+    <div id="memoryList" class="memory-list"></div>
+  </div>
+
+  <div id="toast" class="toast"></div>
+
+  <script>
+    const NS_STORAGE_KEY = 'mem0_recent_namespaces';
+    const CUR_NS_KEY = 'mem0_current_namespace';
+    let currentNs = localStorage.getItem(CUR_NS_KEY) || 'personal';
+    let currentQuery = '';
+    let editingId = null;
+
+    function getNamespaces() {
+      let list = ['personal'];
+      try {
+        const saved = JSON.parse(localStorage.getItem(NS_STORAGE_KEY) || '[]');
+        if (Array.isArray(saved)) {
+          for (const ns of saved) {
+            if (typeof ns === 'string' && ns && !list.includes(ns)) list.push(ns);
+          }
+        }
+      } catch {}
+      if (!list.includes(currentNs)) list.push(currentNs);
+      return list;
+    }
+
+    function saveNamespace(ns) {
+      const list = getNamespaces();
+      if (!list.includes(ns)) list.push(ns);
+      localStorage.setItem(NS_STORAGE_KEY, JSON.stringify(list));
+      localStorage.setItem(CUR_NS_KEY, ns);
+    }
+
+    function renderNamespaces() {
+      const container = document.getElementById('nsPills');
+      container.innerHTML = '';
+      for (const ns of getNamespaces()) {
+        const btn = document.createElement('button');
+        btn.className = 'ns-pill' + (ns === currentNs ? ' active' : '');
+        btn.textContent = ns;
+        btn.onclick = () => selectNamespace(ns);
+        container.appendChild(btn);
+      }
+    }
+
+    function selectNamespace(ns) {
+      currentNs = ns;
+      currentQuery = '';
+      editingId = null;
+      document.getElementById('searchInput').value = '';
+      document.getElementById('clearSearchBtn').style.display = 'none';
+      saveNamespace(ns);
+      renderNamespaces();
+      loadMemories();
+    }
+
+    function switchCustomNs() {
+      const input = document.getElementById('customNs');
+      const val = input.value.trim().toLowerCase();
+      if (!val) return;
+      if (!/^[a-z0-9][a-z0-9._-]{0,63}$/.test(val)) {
+        showToast('namespace 只能包含小写字母、数字、._- 且以字母或数字开头', true);
+        return;
+      }
+      input.value = '';
+      selectNamespace(val);
+    }
+
+    let toastTimer = null;
+    function showToast(msg, isErr = false) {
+      const el = document.getElementById('toast');
+      el.textContent = msg;
+      el.className = 'toast show' + (isErr ? ' err' : '');
+      clearTimeout(toastTimer);
+      toastTimer = setTimeout(() => { el.className = 'toast'; }, 3200);
+    }
+
+    function formatTime(iso) {
+      if (!iso) return '';
+      try {
+        const d = new Date(iso);
+        if (isNaN(d.getTime())) return iso;
+        return d.toLocaleString('zh-CN', { hour12: false });
+      } catch {
+        return iso;
+      }
+    }
+
+    async function apiFetch(url, options = {}) {
+      const resp = await fetch(url, {
+        headers: { 'Content-Type': 'application/json', ...(options.headers || {}) },
+        ...options,
+      });
+      const text = await resp.text();
+      let data = {};
+      try { data = text ? JSON.parse(text) : {}; } catch { data = { error: text || `HTTP ${resp.status}` }; }
+      if (!resp.ok) {
+        throw new Error(data.error || `请求失败 (HTTP ${resp.status})`);
+      }
+      return data;
+    }
+
+    async function loadStatus() {
+      const badge = document.getElementById('statusBadge');
+      try {
+        const data = await apiFetch('/api/status');
+        if (data.ready) {
+          badge.className = 'badge ok';
+          badge.innerHTML = `<span class="dot"></span><span>就绪 · ${escapeHtml(data.llm?.model || '')} + ${escapeHtml(data.embedding?.model || '')} (${data.embedding?.dimensions || '?'}d)</span>`;
+        } else {
+          badge.className = 'badge err';
+          badge.innerHTML = `<span class="dot"></span><span>引擎未就绪</span>`;
+        }
+      } catch (e) {
+        badge.className = 'badge err';
+        badge.innerHTML = `<span class="dot"></span><span>状态异常</span>`;
+      }
+    }
+
+    function escapeHtml(str) {
+      return String(str ?? '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
+    }
+
+    function fallbackSanitizeHtml(rawHtml) {
+      const allowedTags = new Set([
+        'P', 'BR', 'HR', 'H1', 'H2', 'H3', 'H4', 'H5', 'H6',
+        'UL', 'OL', 'LI', 'BLOCKQUOTE', 'PRE', 'CODE',
+        'STRONG', 'B', 'EM', 'I', 'DEL', 'S', 'A',
+        'TABLE', 'THEAD', 'TBODY', 'TR', 'TH', 'TD', 'SPAN', 'DIV', 'INPUT'
+      ]);
+      const tpl = document.createElement('template');
+      tpl.innerHTML = rawHtml;
+      const walk = (node) => {
+        for (const child of Array.from(node.childNodes)) {
+          if (child.nodeType === Node.ELEMENT_NODE) {
+            if (!allowedTags.has(child.tagName)) {
+              child.replaceWith(document.createTextNode(child.textContent || ''));
+              continue;
+            }
+            for (const attr of Array.from(child.attributes)) {
+              const name = attr.name.toLowerCase();
+              const val = attr.value || '';
+              if (name === 'href' && child.tagName === 'A' && /^(https?:|mailto:)/i.test(val.trim())) continue;
+              if (name === 'type' && child.tagName === 'INPUT' && val === 'checkbox') continue;
+              if (['colspan', 'rowspan', 'align', 'checked', 'disabled', 'class'].includes(name)) continue;
+              child.removeAttribute(attr.name);
+            }
+            walk(child);
+          }
+        }
+      };
+      walk(tpl.content);
+      return tpl.innerHTML;
+    }
+
+    function renderMarkdown(raw) {
+      const source = String(raw ?? '');
+      if (typeof window.marked === 'undefined' || typeof window.marked.parse !== 'function') {
+        return `<div style="white-space:pre-wrap">${escapeHtml(source)}</div>`;
+      }
+      try {
+        const parsed = window.marked.parse(source, { gfm: true, breaks: true });
+        const clean = (typeof window.DOMPurify !== 'undefined' && typeof window.DOMPurify.sanitize === 'function')
+          ? window.DOMPurify.sanitize(parsed, { ADD_ATTR: ['target', 'rel'] })
+          : fallbackSanitizeHtml(parsed);
+        const tpl = document.createElement('template');
+        tpl.innerHTML = clean;
+        tpl.content.querySelectorAll('table').forEach((table) => {
+          const wrap = document.createElement('div');
+          wrap.className = 'md-table-wrap';
+          table.parentNode.insertBefore(wrap, table);
+          wrap.appendChild(table);
+        });
+        const mermaidHeadRe = /^(flowchart|graph|sequenceDiagram|classDiagram|stateDiagram(?:-v2)?|erDiagram|gantt|pie|gitGraph|mindmap|timeline)\b/;
+        tpl.content.querySelectorAll('pre > code').forEach((code) => {
+          const cls = code.className || '';
+          const text = (code.textContent || '').trim();
+          const isMermaid = /(?:^|\s)language-mermaid(?:\s|$)/i.test(cls)
+            || (!/language-/.test(cls) && mermaidHeadRe.test(text));
+          if (!isMermaid || !text) return;
+          const pre = code.parentElement;
+          const wrap = document.createElement('div');
+          wrap.className = 'md-mermaid-wrap';
+          wrap.dataset.mermaidSrc = text;
+          wrap.appendChild(pre.cloneNode(true));
+          pre.replaceWith(wrap);
+        });
+        tpl.content.querySelectorAll('a[href]').forEach((a) => {
+          a.setAttribute('target', '_blank');
+          a.setAttribute('rel', 'noopener noreferrer');
+        });
+        return tpl.innerHTML;
+      } catch (e) {
+        return `<div style="white-space:pre-wrap">${escapeHtml(source)}</div>`;
+      }
+    }
+
+    let mermaidInitialized = false;
+    let mermaidRenderSeq = 0;
+
+    async function renderMermaidBlocks(root) {
+      if (!root || typeof window.mermaid === 'undefined') return;
+      const nodes = Array.from(root.querySelectorAll('.md-mermaid-wrap[data-mermaid-src]'));
+      if (!nodes.length) return;
+      if (!mermaidInitialized) {
+        window.mermaid.initialize({
+          startOnLoad: false,
+          theme: 'default',
+          securityLevel: 'strict',
+          flowchart: { htmlLabels: true, useMaxWidth: true },
+        });
+        mermaidInitialized = true;
+      }
+      for (const wrap of nodes) {
+        const src = wrap.dataset.mermaidSrc || '';
+        if (!src) continue;
+        try {
+          mermaidRenderSeq += 1;
+          const id = `mem0-mermaid-${Date.now()}-${mermaidRenderSeq}`;
+          const { svg, bindFunctions } = await window.mermaid.render(id, src);
+          wrap.innerHTML = svg;
+          if (typeof bindFunctions === 'function') bindFunctions(wrap);
+          wrap.removeAttribute('data-mermaid-src');
+        } catch (err) {
+          // 语法失败时保留原代码块，不破坏页面
+          console.warn('mermaid render failed:', err);
+        }
+      }
+    }
+
+    async function loadMemories() {
+      const listEl = document.getElementById('memoryList');
+      const titleEl = document.getElementById('listTitle');
+      titleEl.textContent = `正在加载 [${currentNs}] ...`;
+      try {
+        const data = await apiFetch(`/api/memories?namespace=${encodeURIComponent(currentNs)}&limit=100`);
+        const items = data.results || [];
+        titleEl.textContent = `Namespace: ${currentNs} · 共 ${items.length} 条记忆`;
+        renderMemories(items, false);
+      } catch (e) {
+        titleEl.textContent = `加载失败`;
+        listEl.innerHTML = `<div class="empty">加载失败：${escapeHtml(e.message)}</div>`;
+      }
+    }
+
+    async function searchMemories() {
+      const q = document.getElementById('searchInput').value.trim();
+      if (!q) {
+        clearSearch();
+        return;
+      }
+      currentQuery = q;
+      document.getElementById('clearSearchBtn').style.display = 'inline-flex';
+      const titleEl = document.getElementById('listTitle');
+      const btn = document.getElementById('searchBtn');
+      btn.disabled = true;
+      titleEl.textContent = `正在语义检索 "${q}" ...`;
+      try {
+        const data = await apiFetch('/api/search', {
+          method: 'POST',
+          body: JSON.stringify({ namespace: currentNs, query: q, limit: 20 }),
+        });
+        const items = data.results || [];
+        titleEl.textContent = `搜索 "${q}" · 命中 ${items.length} 条（Namespace: ${currentNs}）`;
+        renderMemories(items, true);
+      } catch (e) {
+        showToast(e.message, true);
+      } finally {
+        btn.disabled = false;
+      }
+    }
+
+    function clearSearch() {
+      currentQuery = '';
+      document.getElementById('searchInput').value = '';
+      document.getElementById('clearSearchBtn').style.display = 'none';
+      loadMemories();
+    }
+
+    function refreshCurrent() {
+      loadStatus();
+      if (currentQuery) searchMemories();
+      else loadMemories();
+    }
+
+    function renderMemories(items, isSearch) {
+      const listEl = document.getElementById('memoryList');
+      if (!items.length) {
+        listEl.innerHTML = `<div class="empty">${isSearch ? '没有匹配到相关记忆。' : '当前 namespace 还没有记忆，在上方输入内容写入第一条吧。'}</div>`;
+        return;
+      }
+      listEl.innerHTML = '';
+      for (const item of items) {
+        const card = document.createElement('div');
+        card.className = 'mem-card';
+
+        if (editingId === item.id) {
+          card.innerHTML = `
+            <div class="edit-box">
+              <textarea id="edit-${item.id}">${escapeHtml(item.memory)}</textarea>
+            </div>
+            <div class="mem-meta">
+              <span class="mono">${escapeHtml(item.id)}</span>
+              <div class="mem-actions">
+                <button class="sm primary" onclick="saveEdit('${item.id}')">保存</button>
+                <button class="sm" onclick="cancelEdit()">取消</button>
+              </div>
+            </div>
+          `;
+        } else {
+          const scoreBadge = (typeof item.score === 'number')
+            ? `<span class="score">相似度 ${item.score.toFixed(3)}</span>` : '';
+          const timeStr = item.updated_at
+            ? `更新于 ${formatTime(item.updated_at)}`
+            : (item.created_at ? `创建于 ${formatTime(item.created_at)}` : '');
+          card.innerHTML = `
+            <div class="mem-text md-body">${renderMarkdown(item.memory)}</div>
+            <div class="mem-meta">
+              <div class="mem-meta-left">
+                ${scoreBadge}
+                <span>${escapeHtml(timeStr)}</span>
+                <span class="mono" title="点击复制完整 ID" onclick="copyId('${item.id}')">${escapeHtml(item.id.slice(0, 8))}</span>
+              </div>
+              <div class="mem-actions">
+                <button class="sm" onclick="startEdit('${item.id}')">编辑</button>
+                <button class="sm danger" onclick="deleteMemory('${item.id}')">删除</button>
+              </div>
+            </div>
+          `;
+        }
+        listEl.appendChild(card);
+      }
+      void renderMermaidBlocks(listEl);
+    }
+
+    function copyId(id) {
+      navigator.clipboard?.writeText(id);
+      showToast('已复制 ID: ' + id);
+    }
+
+    function startEdit(id) {
+      editingId = id;
+      refreshCurrent();
+    }
+
+    function cancelEdit() {
+      editingId = null;
+      refreshCurrent();
+    }
+
+    async function saveEdit(id) {
+      const ta = document.getElementById('edit-' + id);
+      const text = ta ? ta.value.trim() : '';
+      if (!text) {
+        showToast('记忆内容不能为空', true);
+        return;
+      }
+      if (text.length > MAX_MEMORY_TEXT_LENGTH) {
+        showToast(`内容过长（当前 ${text.length} 字符，上限 ${MAX_MEMORY_TEXT_LENGTH} 字符），请精简后再保存`, true);
+        return;
+      }
+      try {
+        await apiFetch(`/api/memories/${encodeURIComponent(id)}`, {
+          method: 'PUT',
+          body: JSON.stringify({ namespace: currentNs, text }),
+        });
+        editingId = null;
+        showToast('记忆已更新');
+        refreshCurrent();
+      } catch (e) {
+        showToast(e.message, true);
+      }
+    }
+
+    async function deleteMemory(id) {
+      if (!confirm('确定要删除这条记忆吗？删除后不可恢复。')) return;
+      try {
+        await apiFetch(`/api/memories/${encodeURIComponent(id)}?namespace=${encodeURIComponent(currentNs)}`, {
+          method: 'DELETE',
+        });
+        showToast('已删除');
+        refreshCurrent();
+      } catch (e) {
+        showToast(e.message, true);
+      }
+    }
+
+    const MAX_MEMORY_TEXT_LENGTH = 8000;
+
+    function updateCharCount() {
+      const ta = document.getElementById('newMemoryText');
+      const el = document.getElementById('charCount');
+      if (!ta || !el) return;
+      const len = ta.value.trim().length;
+      el.textContent = `${len} / ${MAX_MEMORY_TEXT_LENGTH}`;
+      el.style.color = len > MAX_MEMORY_TEXT_LENGTH ? 'var(--danger)' : 'var(--muted)';
+    }
+
+    async function addMemory() {
+      const ta = document.getElementById('newMemoryText');
+      const text = ta.value.trim();
+      if (!text) {
+        showToast('请输入要写入的内容', true);
+        return;
+      }
+      if (text.length > MAX_MEMORY_TEXT_LENGTH) {
+        showToast(`内容过长（当前 ${text.length} 字符，上限 ${MAX_MEMORY_TEXT_LENGTH} 字符），请精简或拆成多条后再写入`, true);
+        return;
+      }
+      const infer = document.getElementById('inferToggle').checked;
+      const btn = document.getElementById('addBtn');
+      const hint = document.getElementById('addHint');
+      btn.disabled = true;
+      const t0 = Date.now();
+      const timer = setInterval(() => {
+        hint.textContent = `处理中 (${((Date.now() - t0) / 1000).toFixed(1)}s)...`;
+      }, 200);
+      try {
+        const data = await apiFetch('/api/memories', {
+          method: 'POST',
+          body: JSON.stringify({ namespace: currentNs, text, infer }),
+        });
+        const results = data.results || [];
+        ta.value = '';
+        updateCharCount();
+        if (results.length > 0) {
+          showToast(`写入成功，提取/更新 ${results.length} 条记忆`);
+        } else {
+          showToast('已处理（AI 判断无新增长期事实或与已有记忆重复）');
+        }
+        clearSearch();
+      } catch (e) {
+        showToast(e.message, true);
+      } finally {
+        clearInterval(timer);
+        hint.textContent = '';
+        btn.disabled = false;
+      }
+    }
+
+    document.getElementById('newMemoryText').addEventListener('input', updateCharCount);
+    document.getElementById('newMemoryText').addEventListener('keydown', (e) => {
+      if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') addMemory();
+    });
+    updateCharCount();
+    document.getElementById('searchInput').addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') searchMemories();
+    });
+    document.getElementById('customNs').addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') switchCustomNs();
+    });
+
+    let mcpInfo = null;
+    let mcpKeyVisible = false;
+    let currentSnippetTab = 'json';
+
+    async function loadMcpInfo() {
+      if (mcpInfo) return mcpInfo;
+      mcpInfo = await apiFetch('/api/mcp-info');
+      document.getElementById('mcpEndpointInput').value = mcpInfo.endpoint || '';
+      document.getElementById('mcpKeyInput').value = mcpInfo.api_key || '';
+      renderSnippet();
+      return mcpInfo;
+    }
+
+    async function toggleMcpPanel() {
+      const panel = document.getElementById('mcpPanel');
+      const open = panel.style.display === 'none';
+      if (open) {
+        panel.style.display = 'block';
+        try {
+          await loadMcpInfo();
+        } catch (e) {
+          showToast('获取 MCP 信息失败：' + e.message, true);
+        }
+      } else {
+        if (mcpKeyVisible) toggleKeyVisibility();
+        panel.style.display = 'none';
+      }
+    }
+
+    function toggleKeyVisibility() {
+      mcpKeyVisible = !mcpKeyVisible;
+      const input = document.getElementById('mcpKeyInput');
+      const btn = document.getElementById('mcpKeyRevealBtn');
+      input.type = mcpKeyVisible ? 'text' : 'password';
+      btn.textContent = mcpKeyVisible ? '隐藏' : '显示';
+      renderSnippet();
+    }
+
+    function selectSnippet(tab) {
+      currentSnippetTab = tab;
+      document.getElementById('tabJson').className = tab === 'json' ? 'sm primary' : 'sm';
+      document.getElementById('tabToml').className = tab === 'toml' ? 'sm primary' : 'sm';
+      document.getElementById('tabCurl').className = tab === 'curl' ? 'sm primary' : 'sm';
+      renderSnippet();
+    }
+
+    function buildSnippetText(reveal) {
+      if (!mcpInfo) return '';
+      const url = mcpInfo.endpoint;
+      const key = reveal ? mcpInfo.api_key : '<API_KEY>';
+      if (currentSnippetTab === 'json') {
+        return JSON.stringify({
+          mcpServers: {
+            mem0: {
+              type: 'streamable-http',
+              url: url,
+              headers: { Authorization: `Bearer ${key}` },
+            },
+          },
+        }, null, 2);
+      }
+      if (currentSnippetTab === 'toml') {
+        return `[mcp_servers.mem0]
+url = "${url}"
+bearer_token = "${key}"
+enabled = true`;
+      }
+      return `curl -X POST "${url}" \
+  -H "Authorization: Bearer ${key}" \
+  -H "Content-Type: application/json" \
+  -H "Accept: application/json, text/event-stream" \
+  -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"test","version":"1"}}}'`;
+    }
+
+    function renderSnippet() {
+      document.getElementById('mcpSnippet').textContent = buildSnippetText(mcpKeyVisible);
+    }
+
+    const installers = {
+      Codex: url => `codex mcp add mem0 --url ${url} --bearer-token-env-var MEM0_MCP_TOKEN`,
+      WillDeep: url => `willdeep mcp add --transport http --bearer-env MEM0_MCP_TOKEN mem0 ${url}`,
+      'Claude Code': url => `claude mcp add --transport http --scope user mem0 ${url} --header "Authorization: Bearer $MEM0_MCP_TOKEN"`,
+    };
+
+    function installCommand(name, endpoint) {
+      if (!endpoint) return '';
+      const url = "'" + endpoint.replaceAll("'", "'\\''") + "'";
+      const prompt = '[ -n "$MEM0_MCP_TOKEN" ] || { printf "API Key: " && read -rs MEM0_MCP_TOKEN && printf "\\n"; }';
+      return `{ ${prompt}; } && [ -n "$MEM0_MCP_TOKEN" ] && export MEM0_MCP_TOKEN && ${installers[name](url)}`;
+    }
+
+    async function copyMcp(text, label) {
+      if (!text) return showToast('请先加载 MCP 接入信息', true);
+      try {
+        await navigator.clipboard.writeText(text);
+        showToast(`已复制${label}`);
+      } catch (error) {
+        showToast('复制失败，请允许浏览器访问剪贴板后重试', true);
+      }
+    }
+
+    function copySnippet() {
+      return copyMcp(buildSnippetText(true), '完整配置片段（含 API Key）');
+    }
+
+    for (const name of Object.keys(installers)) {
+      const button = document.createElement('button');
+      const action = document.createElement('span');
+      action.textContent = '复制命令';
+      button.append(name, action);
+      button.onclick = () => copyMcp(installCommand(name, mcpInfo?.endpoint), `${name} 安装命令`);
+      document.getElementById('installCommands').append(button);
+    }
+
+    renderNamespaces();
+    loadStatus();
+    loadMemories();
+  </script>
+</body>
+</html>
