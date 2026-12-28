@@ -1,9 +1,13 @@
 const {test} = require('node:test');
 const assert = require('node:assert/strict');
 const {spawnSync} = require('node:child_process');
-const html = require('node:fs').readFileSync(__dirname + '/web_ui.html', 'utf8');
-const code = html.slice(html.indexOf('const installers ='), html.indexOf('async function copyMcp'));
-const build = require('node:vm').runInNewContext(code + '\ninstallCommand');
+const ts = require('../console/node_modules/typescript');
+const source = require('node:fs').readFileSync(__dirname + '/../console/src/access.ts', 'utf8');
+const code = ts.transpileModule(source.slice(source.indexOf('export function snippets')), {
+  compilerOptions: {module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022},
+}).outputText;
+const snippets = require('node:vm').runInNewContext(code + '\nexports.snippets', {exports: {}});
+const build = (name, endpoint) => snippets(endpoint)[name];
 const url = "https://example.invalid/mcp?a='&b=$HOME";
 const clients = {
   Codex: ['codex','mcp','add','mem0','--url',url,'--bearer-token-env-var','MEM0_MCP_TOKEN'],
@@ -20,6 +24,6 @@ for (const shell of ['bash','zsh']) for (const [name,args] of Object.entries(cli
       assert.deepEqual(result.stdout.replace(/^API Key: \n/,'').trimEnd().split('\n'),args);
     }
     assert.notEqual(run('\n').status,0);
-    assert.equal(build(name,''),'');
+    assert.ok(!command.includes('fake input'));
   });
 }

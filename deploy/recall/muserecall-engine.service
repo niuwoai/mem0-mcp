@@ -1,0 +1,33 @@
+[Unit]
+Description=MuseRecall local memory engine
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=recall-engine
+Group=recall-engine
+WorkingDirectory=/opt/muserecall/current
+EnvironmentFile=/etc/muserecall/runtime.env
+Environment=HOME=/var/lib/muserecall/memory MEM0_DIR=/var/lib/muserecall/memory/store
+ExecStartPre=/usr/bin/test -d /var/lib/muserecall/memory/store
+ExecStart=/opt/muserecall/current/.venv/bin/python3.11 -Bu mcp-server/server.py
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=120
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+CapabilityBoundingSet=
+ReadWritePaths=/var/lib/muserecall/memory
+MemoryMax=2G
+CPUQuota=200%
+LimitCORE=0
+
+[Install]
+WantedBy=multi-user.target

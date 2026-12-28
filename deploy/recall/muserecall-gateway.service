@@ -1,0 +1,34 @@
+[Unit]
+Description=MuseRecall local gateway
+Wants=muserecall-engine.service
+After=muserecall-engine.service
+
+[Service]
+User=recall-gateway
+Group=recall-gateway
+WorkingDirectory=/opt/muserecall/current
+EnvironmentFile=/etc/muserecall/runtime.env
+UnsetEnvironment=MUSERECALL_PROVIDER_KEY MEM0_LLM_API_KEY MEM0_EMBED_API_KEY
+Environment=HOME=/var/lib/muserecall/access MUSERECALL_STATE=/var/lib/muserecall/access/store MUSERECALL_BIND=127.0.0.1
+ExecStartPre=/usr/bin/test -s /opt/muserecall/current/console/dist/index.html
+ExecStartPre=/usr/bin/test -d /var/lib/muserecall/access/store
+ExecStart=/opt/muserecall/current/.venv/bin/python3.11 -Bu gateway/gateway.py
+Restart=on-failure
+RestartSec=5
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+CapabilityBoundingSet=
+ReadWritePaths=/var/lib/muserecall/access
+MemoryMax=256M
+CPUQuota=100%
+LimitCORE=0
+
+[Install]
+WantedBy=multi-user.target

@@ -363,14 +363,14 @@ def test_unstarted_service_refuses_tools_without_io() -> None:
 
 
 def test_dimension_is_measured_instead_of_assumed() -> None:
-    measured = server.embedding_dimensions({"embeddings": [[0.1, -0.2, 0.3, 0.4, 0.5]]})
+    measured = server.embedding_dimensions({"data": [{"embedding": [0.1, -0.2, 0.3, 0.4, 0.5]}]})
     assert measured == 5
     config = server.memory_config(measured)
-    assert config["embedder"]["config"]["embedding_dims"] == 5
+    assert config["embedder"]["config"]["openai_base_url"] == server.EMBEDDING_BASE_URL
     assert config["vector_store"]["config"]["embedding_model_dims"] == 5
-    assert config["vector_store"]["config"]["path"] == "/opt/mem0-mcp/data/qdrant"
-    assert config["history_db_path"] == "/opt/mem0-mcp/data/history.db"
-    assert config["llm"]["config"]["ollama_base_url"] == server.OLLAMA_URL
+    assert config["vector_store"]["config"]["path"] == str(server.DATA_DIR / 'qdrant')
+    assert config["history_db_path"] == str(server.DATA_DIR / 'history.db')
+    assert config["llm"]["config"]["openai_base_url"] == server.LLM_BASE_URL
 
 
 @pytest.mark.parametrize("payload", [
@@ -380,6 +380,8 @@ def test_dimension_is_measured_instead_of_assumed() -> None:
     {"embeddings": [[float("inf")]]}, {"embeddings": [[1.0] * (server.MAX_EMBEDDING_DIMENSIONS + 1)]},
 ])
 def test_invalid_actual_embedding_prevents_configuration(payload: object) -> None:
+    if isinstance(payload, dict) and 'embeddings' in payload:
+        payload = {'data': [{'embedding': item} for item in payload['embeddings']]}
     with pytest.raises(ValueError):
         server.embedding_dimensions(payload)
 
@@ -390,36 +392,39 @@ def test_invalid_dimension_cannot_build_config(dimensions: object) -> None:
         server.memory_config(dimensions)
 
 
+@pytest.fixture(autouse=True)
+def model_settings(monkeypatch: pytest.MonkeyPatch) -> None:
+    for provider in ('LLM', 'EMBEDDING'):
+        monkeypatch.setattr(server, provider + '_API_KEY', 'fixture')
+        monkeypatch.setattr(server, provider + '_MODEL', 'mock')
+        monkeypatch.setattr(server, provider + '_BASE_URL', 'https://model.invalid/v1')
+
+
 def test_model_preflight_uses_fixed_safe_probes_and_actual_dimensions(monkeypatch: pytest.MonkeyPatch) -> None:
     requests: list[httpx.Request] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
         requests.append(request)
-        if request.url.path == "/api/tags":
-            return httpx.Response(200, json={"models": [{"model": server.LLM_MODEL}, {"name": server.EMBEDDING_MODEL}]})
-        if request.url.path == "/api/embed":
-            return httpx.Response(200, json={"embeddings": [[0.5, 0.25, -0.5]]})
-        if request.url.path == "/api/chat":
-            return httpx.Response(200, json={"message": {"content": "OK"}})
+        if request.url.path == '/v1/embeddings':
+            return httpx.Response(200, json={'data': [{'embedding': [0.5, 0.25, -0.5]}]})
+        if request.url.path == '/v1/chat/completions':
+            return httpx.Response(200, json={'choices': [{'message': {'content': '{}'}}]})
         raise AssertionError("unexpected preflight endpoint")
 
     original_client = httpx.Client
 
     def make_client(**kwargs: object) -> httpx.Client:
-        assert kwargs["base_url"] == server.OLLAMA_URL
         assert kwargs["trust_env"] is False
         return original_client(**kwargs, transport=httpx.MockTransport(handler))
 
     monkeypatch.setattr(server.httpx, "Client", make_client)
     assert server.probe_models() == 3
-    assert [request.url.path for request in requests] == ["/api/tags", "/api/embed", "/api/chat"]
-    assert json.loads(requests[1].content) == {"model": server.EMBEDDING_MODEL, "input": server.PROBE_TEXT}
-    warmup = json.loads(requests[2].content)
+    assert [request.url.path for request in requests] == ['/v1/embeddings', '/v1/chat/completions']
+    assert json.loads(requests[0].content) == {"model": server.EMBEDDING_MODEL, "input": server.PROBE_TEXT}
+    warmup = json.loads(requests[1].content)
     assert warmup["messages"][0]["role"] == "system"
-    assert len(warmup["messages"][0]["content"]) > 30_000
-    assert warmup["keep_alive"] == -1
-    assert warmup["format"] == "json"
-    assert warmup["options"]["num_predict"] <= 16
+    assert warmup['response_format'] == {'type': 'json_object'}
+    assert warmup['max_tokens'] == server.WARMUP_OUTPUT_TOKENS
     rendered = b"".join(request.content for request in requests).decode()
     assert PRIVATE_TEXT not in rendered
     assert PRIVATE_QUERY not in rendered
@@ -438,7 +443,7 @@ def test_missing_model_does_not_trigger_pull_or_open_storage(monkeypatch: pytest
     ))
     with pytest.raises(ValueError):
         server.probe_models()
-    assert requests == ["/api/tags"]
+    assert requests == ['/v1/embeddings']
 
 
 def test_protocol_tools_are_exactly_six_and_use_stateless_json(service: server.MemoryService) -> None:
@@ -539,7 +544,7 @@ def test_health_returns_503_without_engine_or_model_probes() -> None:
 @pytest.mark.parametrize("path", ["/health", "/mcp"])
 @pytest.mark.parametrize("host", [
     "evil.example", "localhost.evil.example:8765", "127.0.0.1:9999", "[::1]:9999",
-    "q3.broadbill-mine.ts.net.evil.example", "q3.broadbill-mine.ts.net:8444",
+    "private.example.evil.example", "private.example:8444",
 ])
 def test_rebinding_hosts_are_rejected_for_both_routes(
     service: server.MemoryService, path: str, host: str,
@@ -552,8 +557,8 @@ def test_rebinding_hosts_are_rejected_for_both_routes(
 
 @pytest.mark.parametrize("path", ["/health", "/mcp"])
 @pytest.mark.parametrize("origin", [
-    "null", "https://evil.example", "http://localhost:9999", "https://q3.broadbill-mine.ts.net.evil.example",
-    "https://q3.broadbill-mine.ts.net:8444", "http://q3.broadbill-mine.ts.net:8443",
+    "null", "https://evil.example", "http://localhost:9999", "https://private.example.evil.example",
+    "https://private.example:8444", "http://private.example:8443",
 ])
 def test_unknown_origins_are_rejected(service: server.MemoryService, path: str, origin: str) -> None:
     app = server.create_server(service).streamable_http_app()
@@ -564,7 +569,6 @@ def test_unknown_origins_are_rejected(service: server.MemoryService, path: str, 
 
 @pytest.mark.parametrize("origin", [
     "http://localhost:8765", "http://127.0.0.1:8765", "http://[::1]:8765",
-    "https://q3.broadbill-mine.ts.net", "https://q3.broadbill-mine.ts.net:8443",
 ])
 def test_expected_local_and_private_https_origins_are_accepted(
     service: server.MemoryService, origin: str,
@@ -582,7 +586,7 @@ def test_allowlists_have_no_wildcards() -> None:
 
 def test_health_never_reads_memories(service: server.MemoryService, engine: EngineSpy) -> None:
     payload = service.health()
-    assert payload["app_version"] == "0.1.0-rc3"
+    assert payload["app_version"] == server.APP_VERSION
     assert payload["engine"]["version"] == "2.2.1"
     assert engine.calls == []
 

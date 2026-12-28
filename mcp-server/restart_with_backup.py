@@ -3,7 +3,6 @@
 import json
 from pathlib import Path
 import subprocess
-import sys
 import time
 
 SERVICE = 'mem0-mcp.service'
@@ -20,7 +19,7 @@ def identity() -> dict[str, str]:
     return dict(line.split('=', 1) for line in result.stdout.splitlines() if '=' in line)
 
 
-result: dict[str, object] = {'version': '0.1.0-rc3', 'before': identity()}
+result: dict[str, object] = {'version': '0.5.0-rc2', 'before': identity()}
 if result['before'].get('MainPID') in ('0', None):
     raise SystemExit('Refusing restart verification: MCP must initially be running')
 

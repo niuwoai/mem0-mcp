@@ -2,13 +2,13 @@
 <html lang="zh-CN">
 <head>
   <meta charset="UTF-8" />
-  <meta name="application-version" content="0.3.0-rc1" />
+  <meta name="application-version" content="0.5.0-rc2" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Mem0 记忆管理台</title>
+  <title>MuseRecall 记忆管理台</title>
   <script src="/vendor/marked.min.js"></script>
-  <script>if (!window.marked || typeof window.marked.parse !== "function") { document.write("<script src=\"https://cdn.jsdelivr.net/npm/marked@12.0.2/marked.min.js\"><\/script>"); }</script>
-  <script src="https://cdn.jsdelivr.net/npm/dompurify@3.2.4/dist/purify.min.js"></script>
-  <script src="https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.min.js"></script>
+  <script src="/vendor/purify.min.js"></script>
+  <script defer src="/vendor/mermaid.min.js"></script>
+  <script defer src="/admin.js"></script>
   <style>
     :root {
       --bg: #f6f7f9;
@@ -419,17 +419,60 @@
       #mcpPanel { padding: 14px; }
       .mcp-row > .primary { min-width: 72px; }
     }
+    .admin-grid {display:grid;grid-template-columns:repeat(auto-fit,minmax(min(190px,100%),1fr));gap:10px}
+    .admin-grid label {display:grid;gap:4px;font-size:13px}
+    .admin-grid input, .admin-row input, .admin-row select, #exportForm select {min-width:0;width:100%;font:inherit;border:1px solid var(--border);border-radius:8px;padding:8px;background:white}
+    .admin-row {display:flex;gap:8px;align-items:center;margin:8px 0;flex-wrap:wrap}
+    .admin-row > input, .admin-row > select {flex:1 1 100px}
+    .admin-row > div {flex:1;overflow-wrap:anywhere;min-width:0}
+    .admin-row small {display:block;color:var(--muted);margin-top:3px}
+    #tokenForm {padding:12px;background:white;border:1px solid var(--border);border-radius:10px}
+    #tokenForm summary {font-weight:600;cursor:pointer}
+    #tokenForm .admin-grid {margin:12px 0}
+    #exportForm {font-size:13px}
+    #exportForm select {width:auto}
+    #exportForm input {flex:1;min-width:110px}
+    #tokenList {max-height:280px;overflow:auto}
+    .admin-row label input[type=radio] {width:auto;vertical-align:middle;margin:0 5px 0 0}
+    .provider-pair {display:grid;grid-template-columns:repeat(auto-fit,minmax(min(310px,100%),1fr));gap:16px;margin:16px 0}
+    .provider-pair section {display:grid;gap:10px;min-width:0;padding:16px;border:1px solid var(--border);background:#f8fafc;border-radius:12px}
+    .provider-pair label {display:grid;gap:4px;font-size:13px;font-weight:500;min-width:0}
+    .provider-pair :is(select,input) {appearance:auto;box-sizing:border-box;min-width:0;width:100%;height:38px;border:1px solid #d5deeb;border-radius:8px;background:white;padding:0 10px;font:inherit;color:var(--text)}
+    .provider-pair .admin-row {margin:0}
+    .provider-pair small,#modelResult {font-size:12px;color:var(--muted);overflow-wrap:anywhere}
+    .provider-pair small[data-error=true],#modelResult[data-error=true] {color:var(--danger)}
+    #statusBadge {max-width:100%;overflow-wrap:anywhere;white-space:normal}
+    header>div {min-width:0}
   </style>
 </head>
 <body>
   <div class="container">
     <header>
-      <h1>Mem0 记忆管理台</h1>
+      <h1>MuseRecall 记忆管理台</h1>
       <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
-        <button id="mcpToggleBtn" class="sm" onclick="toggleMcpPanel()">MCP 地址与 API Key</button>
+        <button id="modelsToggle" class="sm" aria-controls="modelsForm" aria-expanded="false">模型设置</button>
+        <button id="mcpToggleBtn" class="sm" onclick="toggleMcpPanel()">MCP 与令牌</button>
+        <button id="exportToggle" class="sm">导出记忆</button>
         <div id="statusBadge" class="badge"><span class="dot"></span><span>检测服务状态...</span></div>
       </div>
     </header>
+
+    <form id="modelsForm" class="card" hidden autocomplete="off">
+      <strong>模型设置</strong>
+      <p class="mcp-note">请选择支持 OpenAI 兼容接口的服务。加载列表只发送密钥，不发送记忆。保存时会用示例文本验证两个模型，可能产生费用。</p>
+      <div class="provider-pair" id="providerFields"></div>
+      <div class="admin-row"><div id="modelResult" role="status"></div><button type="button" id="cancelModels">取消</button><button class="primary" id="saveModels">验证并保存</button></div>
+    </form>
+    <form id="exportForm" class="card" hidden>
+      <strong>导出记忆</strong>
+      <div class="admin-row">
+        <select id="exportRange" aria-label="导出范围"><option value="selected">指定 Namespace</option><option value="all">全部 Namespace</option></select>
+        <input id="exportNames" type="text" aria-label="Namespace" placeholder="多个名称用逗号隔开" required>
+        <select id="exportFormat" aria-label="文件格式"><option value="json">JSON</option><option value="jsonl">JSONL</option><option value="md">Markdown</option></select>
+        <button class="primary">下载</button>
+      </div>
+      <small>包含完整正文、ID 和时间，不含向量和访问令牌。请妥善保存文件。</small>
+    </form>
 
     <div id="mcpPanel" class="card" style="display:none;border-color:#bfdbfe;background:#f8fbff;">
       <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:10px;flex-wrap:wrap;">
@@ -444,14 +487,31 @@
             <button class="sm primary" onclick="copyMcp(mcpInfo?.endpoint, 'MCP 地址')">复制地址</button>
           </div>
         </div>
-        <div>
-          <label class="mcp-label" for="mcpKeyInput">API Key</label>
+        <section>
+          <strong>访问令牌</strong>
+          <div id="tokenList" aria-live="polite"></div>
+          <form id="tokenForm"><details>
+            <summary>创建令牌</summary>
+            <div class="admin-grid">
+              <label>名称<input id="tokenName" type="text" maxlength="80" required placeholder="例如 Codex"></label>
+              <label>备注<input id="tokenNote" type="text" maxlength="500" placeholder="可选"></label>
+              <label>到期时间（本地时间）<input id="expiry" type="datetime-local"></label>
+            </div>
+            <strong>Namespace 权限</strong>
+            <p class="mcp-note">选中默认分组。只追加和读写仅允许原文写入，完全访问允许 AI 提炼和删除。留空到期时间表示永久有效。</p>
+            <div id="grantRows"></div>
+            <div class="admin-row"><button id="addScope" type="button">添加分组</button><button class="primary" id="issue">创建令牌</button></div>
+          </details></form>
+        </section>
+        <div id="once" hidden>
+          <label class="mcp-label" for="mcpKeyInput">新令牌仅显示一次，关闭后无法找回。</label>
           <div class="mcp-row">
             <div class="mcp-field">
               <input id="mcpKeyInput" type="password" readonly autocomplete="off" />
               <button id="mcpKeyRevealBtn" class="sm" onclick="toggleKeyVisibility()">显示</button>
             </div>
-            <button class="sm primary" onclick="copyMcp(mcpInfo?.api_key, 'API Key')">复制 Key</button>
+            <button class="sm primary" onclick="copyMcp(document.getElementById('mcpKeyInput').value, 'API Key')">复制 Key</button>
+            <button id="dismissKey" class="sm">完成</button>
           </div>
         </div>
         <div>
@@ -681,8 +741,8 @@
       try {
         const parsed = window.marked.parse(source, { gfm: true, breaks: true });
         const clean = (typeof window.DOMPurify !== 'undefined' && typeof window.DOMPurify.sanitize === 'function')
-          ? window.DOMPurify.sanitize(parsed, { ADD_ATTR: ['target', 'rel'] })
-          : fallbackSanitizeHtml(parsed);
+          ? window.DOMPurify.sanitize(parsed, { USE_PROFILES: {html:true}, FORBID_TAGS:['form','input','style','button','img'], FORBID_ATTR:['id','name','style'] })
+          : escapeHtml(source);
         const tpl = document.createElement('template');
         tpl.innerHTML = clean;
         tpl.content.querySelectorAll('table').forEach((table) => {
@@ -978,7 +1038,6 @@
       if (mcpInfo) return mcpInfo;
       mcpInfo = await apiFetch('/api/mcp-info');
       document.getElementById('mcpEndpointInput').value = mcpInfo.endpoint || '';
-      document.getElementById('mcpKeyInput').value = mcpInfo.api_key || '';
       renderSnippet();
       return mcpInfo;
     }
@@ -990,11 +1049,12 @@
         panel.style.display = 'block';
         try {
           await loadMcpInfo();
+          await refreshTokens();
         } catch (e) {
           showToast('获取 MCP 信息失败：' + e.message, true);
         }
       } else {
-        if (mcpKeyVisible) toggleKeyVisibility();
+        forgetToken();
         panel.style.display = 'none';
       }
     }
@@ -1019,7 +1079,7 @@
     function buildSnippetText(reveal) {
       if (!mcpInfo) return '';
       const url = mcpInfo.endpoint;
-      const key = reveal ? mcpInfo.api_key : '<API_KEY>';
+      const key = '<API_KEY>';
       if (currentSnippetTab === 'json') {
         return JSON.stringify({
           mcpServers: {
@@ -1072,7 +1132,7 @@ enabled = true`;
     }
 
     function copySnippet() {
-      return copyMcp(buildSnippetText(true), '完整配置片段（含 API Key）');
+      return copyMcp(buildSnippetText(false), '配置模板，请替换 API Key 占位符');
     }
 
     for (const name of Object.keys(installers)) {

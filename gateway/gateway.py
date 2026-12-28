@@ -1,446 +1,594 @@
-"""Mem0 gateway & Web management UI behind SSLcat authentication."""
+"""MuseRecall public boundary. Only this process exposes HTTP outside the engine."""
 
 from __future__ import annotations
 
+import base64
 import hmac
-import http.client
 import json
 import logging
 import os
-from pathlib import Path
-import secrets
 import socket
 import threading
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import parse_qs, urlparse
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import AsyncIterator, Callable
+from urllib.parse import urlparse
+from uuid import UUID
 
-VERSION = "0.3.0-rc1"
-LISTEN_HOST = "127.0.0.1"
+import anyio
+import httpx
+import uvicorn
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
+from fastapi.staticfiles import StaticFiles
+from starlette.background import BackgroundTask
+
+from access import NAMESPACE, Store, authorize, can_export
+from export_queue import CHUNK, FORMATS, Operations
+
+VERSION = "0.5.0-rc2"
+LISTEN_HOST = os.getenv("MUSERECALL_BIND", "127.0.0.1")
 LISTEN_PORT = 18765
 UPSTREAM_HOST = "127.0.0.1"
 UPSTREAM_PORT = 8765
-TOKEN_FILE = Path("/opt/mem0-public-gateway/secret/token")
-WEB_UI_FILE = Path("/opt/mem0-public-gateway/web_ui.html")
-MARKED_JS_FILE = Path("/opt/mem0-public-gateway/vendor/marked.min.js")
+HERE = Path(__file__).resolve().parent
+DIST = Path(os.environ.get("MUSERECALL_CONSOLE", HERE.parent / "console" / "dist"))
+PUBLIC_URL = os.environ.get("MUSERECALL_URL", "http://127.0.0.1:18765").rstrip("/")
 MAX_REQUEST_BYTES = 1_048_576
 MAX_RESPONSE_BYTES = 4_194_304
 UPSTREAM_TIMEOUT_SECONDS = 660
-MAX_CONCURRENT_REQUESTS = 8
 MAX_CONNECTIONS = 32
-CLIENT_IO_TIMEOUT_SECONDS = 15
-ALLOWED_HOSTS = {"mem0.83d.me", "127.0.0.1", "localhost"}
+ORIGIN = urlparse(PUBLIC_URL)
+if (
+    not ORIGIN.hostname
+    or ORIGIN.username is not None
+    or ORIGIN.path
+    or ORIGIN.query
+    or ORIGIN.fragment
+    or ORIGIN.scheme not in ("http", "https")
+    or (ORIGIN.scheme == "http" and ORIGIN.hostname not in ("localhost", "127.0.0.1"))
+):
+    raise ValueError("MUSERECALL_URL must be an HTTPS origin or loopback HTTP origin")
+ALLOWED_HOSTS = {
+    ORIGIN.netloc.lower(),
+    f"127.0.0.1:{LISTEN_PORT}",
+    f"localhost:{LISTEN_PORT}",
+}
+SECURITY_HEADERS = {
+    "X-App-Version": VERSION,
+    "Cache-Control": "no-store",
+    "X-Content-Type-Options": "nosniff",
+    "X-Frame-Options": "DENY",
+    "Referrer-Policy": "no-referrer",
+    "Content-Security-Policy": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
+    "img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; "
+    "form-action 'self'; object-src 'none'",
+}
 
 
-def load_or_create_token() -> str:
-    TOKEN_FILE.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    if not TOKEN_FILE.exists():
-        token = secrets.token_urlsafe(48)
-        try:
-            fd = os.open(TOKEN_FILE, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        except FileExistsError:
-            pass
-        else:
-            with os.fdopen(fd, "w", encoding="ascii") as output:
-                output.write(token + "\n")
-    info = TOKEN_FILE.stat()
-    if info.st_mode & 0o077:
-        raise PermissionError("gateway token has permissions wider than 0600")
-    token = TOKEN_FILE.read_text(encoding="ascii").strip()
-    if len(token) < 48:
-        raise ValueError("gateway token is too short")
-    return token
+def error(status: int, code: str) -> JSONResponse:
+    return JSONResponse({"error": code}, status_code=status, headers=SECURITY_HEADERS)
 
 
-def _parse_mcp_body(raw: bytes, content_type: str) -> dict:
-    if "text/event-stream" in content_type.lower():
-        for line in raw.decode("utf-8", errors="replace").splitlines():
-            if line.startswith("data:"):
-                chunk = line[5:].strip()
-                if chunk:
-                    return json.loads(chunk)
-        raise RuntimeError("empty event-stream from upstream MCP")
-    return json.loads(raw.decode("utf-8"))
-
-
-def _mcp_post(payload: dict, session_id: str | None = None) -> tuple[int, str | None, dict]:
-    headers = {
-        "Host": f"{UPSTREAM_HOST}:{UPSTREAM_PORT}",
-        "Content-Type": "application/json",
-        "Accept": "application/json, text/event-stream",
-    }
-    if session_id:
-        headers["Mcp-Session-Id"] = session_id
-    conn = http.client.HTTPConnection(UPSTREAM_HOST, UPSTREAM_PORT, timeout=UPSTREAM_TIMEOUT_SECONDS)
-    try:
-        conn.request("POST", "/mcp", body=json.dumps(payload).encode("utf-8"), headers=headers)
-        resp = conn.getresponse()
-        raw = resp.read(MAX_RESPONSE_BYTES + 1)
-        if len(raw) > MAX_RESPONSE_BYTES:
-            raise RuntimeError("upstream response too large")
-        ctype = resp.getheader("Content-Type") or ""
-        return resp.status, resp.getheader("Mcp-Session-Id"), _parse_mcp_body(raw, ctype)
-    finally:
-        conn.close()
-
-
-def call_mcp_tool(tool_name: str, arguments: dict) -> tuple[bool, dict | str]:
-    status, session_id, init_res = _mcp_post({
-        "jsonrpc": "2.0",
-        "id": 1,
-        "method": "initialize",
-        "params": {
-            "protocolVersion": "2025-03-26",
-            "capabilities": {},
-            "clientInfo": {"name": "mem0-web-ui", "version": VERSION},
-        },
-    })
-    if status != 200 or "result" not in init_res:
-        return False, "MCP 初始化失败"
-
-    status, _, res = _mcp_post(
-        {
-            "jsonrpc": "2.0",
-            "id": 2,
-            "method": "tools/call",
-            "params": {"name": tool_name, "arguments": arguments},
-        },
-        session_id=session_id,
+def create_app(
+    admin: str,
+    html: bytes,
+    store: Store,
+    *,
+    transport: httpx.BaseTransport | None = None,
+) -> FastAPI:
+    if len(admin.strip()) < 20:
+        raise ValueError("MUSERECALL_ADMIN_SECRET requires at least 20 characters")
+    basic = b"Basic " + base64.b64encode(("admin:" + admin).encode())
+    internal = {"X-Admin": basic.decode("ascii")}
+    upstream = httpx.Client(
+        base_url=f"http://{UPSTREAM_HOST}:{UPSTREAM_PORT}",
+        transport=transport,
+        follow_redirects=False,
+        trust_env=False,
+        timeout=httpx.Timeout(UPSTREAM_TIMEOUT_SECONDS, connect=5),
     )
-    if status != 200 or "result" not in res:
-        err = res.get("error", {}).get("message") if isinstance(res, dict) else None
-        return False, err or "MCP 工具调用失败"
-    result = res["result"]
-    if result.get("isError"):
-        msg = "操作失败"
-        content = result.get("content")
-        if isinstance(content, list) and content and isinstance(content[0], dict):
-            msg = str(content[0].get("text") or msg)
-        return False, msg
-    structured = result.get("structuredContent")
-    if isinstance(structured, dict):
-        return True, structured
-    content = result.get("content")
-    if isinstance(content, list) and content and isinstance(content[0], dict):
-        return True, json.loads(content[0].get("text", "{}"))
-    return True, {}
+    ops = Operations(store.path, upstream, internal)
+    # Serialize archive/removal against memory writes, including multi-record imports.
+    writes = threading.RLock()
 
-
-def fetch_upstream_health() -> tuple[int, bytes]:
-    conn = http.client.HTTPConnection(UPSTREAM_HOST, UPSTREAM_PORT, timeout=15)
-    try:
-        conn.request("GET", "/health", headers={"Host": f"{UPSTREAM_HOST}:{UPSTREAM_PORT}"})
-        resp = conn.getresponse()
-        return resp.status, resp.read(65536)
-    finally:
-        conn.close()
-
-
-class Gateway(ThreadingHTTPServer):
-    daemon_threads = True
-
-    def __init__(self, address: tuple[str, int], token: str, html_bytes: bytes, marked_bytes: bytes = b"") -> None:
-        super().__init__(address, Handler)
-        self.token = token
-        self.html_bytes = html_bytes
-        self.marked_bytes = marked_bytes
-        self.capacity = threading.BoundedSemaphore(MAX_CONCURRENT_REQUESTS)
-        self.connections = threading.BoundedSemaphore(MAX_CONNECTIONS)
-
-    def process_request(self, request: socket.socket, client_address: tuple[str, int]) -> None:
-        if not self.connections.acquire(blocking=False):
-            request.close()
-            return
-        request.settimeout(CLIENT_IO_TIMEOUT_SECONDS)
+    @asynccontextmanager
+    async def lifespan(_: FastAPI) -> AsyncIterator[None]:
+        await anyio.to_thread.run_sync(ops.start)
         try:
-            super().process_request(request, client_address)
-        except Exception:
-            self.connections.release()
-            raise
-
-    def process_request_thread(self, request: socket.socket, client_address: tuple[str, int]) -> None:
-        try:
-            super().process_request_thread(request, client_address)
+            yield
         finally:
-            self.connections.release()
+            await anyio.to_thread.run_sync(ops.close)
+            await anyio.to_thread.run_sync(upstream.close)
 
+    app = FastAPI(
+        title="MuseRecall",
+        version=VERSION,
+        docs_url=None,
+        redoc_url=None,
+        openapi_url=None,
+        lifespan=lifespan,
+        redirect_slashes=False,
+    )
 
-class Handler(BaseHTTPRequestHandler):
-    server: Gateway
-    server_version = "Mem0Gateway/" + VERSION
-    sys_version = ""
+    @app.exception_handler(ValueError)
+    @app.exception_handler(RequestValidationError)
+    async def invalid(_: Request, exc: Exception) -> Response:
+        return error(400, "invalid_input")
 
-    def log_message(self, format: str, *args: object) -> None:
-        logging.info("request completed status=%s", args[1] if len(args) > 1 else "unknown")
+    @app.exception_handler(PermissionError)
+    async def denied(_: Request, exc: Exception) -> Response:
+        return error(403, "permission_denied")
 
-    def reply(self, status: int, payload: bytes = b"", content_type: str = "text/plain; charset=utf-8") -> None:
-        self.send_response(status)
-        self.send_header("X-App-Version", VERSION)
-        self.send_header("Content-Type", content_type)
-        self.send_header("Content-Length", str(len(payload)))
-        self.send_header("Cache-Control", "no-store")
-        self.end_headers()
-        if payload:
-            self.wfile.write(payload)
+    @app.exception_handler(httpx.HTTPError)
+    async def unavailable(_: Request, exc: Exception) -> Response:
+        logging.warning("engine unavailable: %s", type(exc).__name__)
+        return error(502, "upstream_unavailable")
 
-    def reply_json(self, status: int, data: object) -> None:
-        body = json.dumps(data, ensure_ascii=False).encode("utf-8")
-        self.reply(status, body, "application/json; charset=utf-8")
-
-    def check_host(self) -> bool:
-        host = self.headers.get("Host", "").split(":", 1)[0].lower()
+    @app.middleware("http")
+    async def security(request: Request, call_next: Callable) -> Response:
+        path, method = request.scope["path"], request.method
+        host = request.headers.get("host", "").lower()
+        origin = request.headers.get("origin")
         if host not in ALLOWED_HOSTS:
-            self.reply(421)
-            return False
-        return True
+            return error(421, "invalid_host")
+        if (
+            origin
+            and origin != PUBLIC_URL
+            and not (
+                host in {f"localhost:{LISTEN_PORT}", f"127.0.0.1:{LISTEN_PORT}"}
+                and origin == "http://" + host
+            )
+        ):
+            return error(403, "invalid_origin")
+        auth = request.headers.get("authorization", "")
+        request.state.token_id = None
+        request.state.namespace = None
+        request.state.action = None
+        request.state.policy = None
+        if path == "/mcp" or (path == "/api/export" and auth.startswith("Bearer ")):
+            policy = await anyio.to_thread.run_sync(store.authenticate, auth)
+            if not policy:
+                await anyio.to_thread.run_sync(ops.audit, "bearer.denied", 401)
+                return error(401, "unauthorized")
+            request.state.policy = policy
+            request.state.token_id = policy["id"]
+        elif path != "/health" and not hmac.compare_digest(auth.encode(), basic):
+            if path.startswith("/api/"):
+                await anyio.to_thread.run_sync(ops.audit, "admin.denied", 401)
+            response = error(401, "unauthorized")
+            response.headers["WWW-Authenticate"] = (
+                'Basic realm="MuseRecall", charset="UTF-8"'
+            )
+            return response
+        if method in ("POST", "PUT", "PATCH", "DELETE"):
+            if (
+                method != "DELETE" or request.headers.get("content-length", "0") != "0"
+            ) and request.headers.get("content-type", "").split(";")[
+                0
+            ].strip().lower() != "application/json":
+                return error(415, "json_required")
+            length = request.headers.get(
+                "content-length", "0" if method == "DELETE" else ""
+            )
+            if not length.isdecimal() or "transfer-encoding" in request.headers:
+                return error(411, "length_required")
+            if len(length) > 9 or int(length) > MAX_REQUEST_BYTES:
+                return error(413, "too_large")
+        response = await call_next(request)
+        response.headers.update(SECURITY_HEADERS)
+        route = request.scope.get("route")
+        if path == "/mcp" or (
+            path.startswith("/api/")
+            and (
+                method != "GET"
+                or path == "/api/export"
+                or path.endswith("/download")
+                or response.status_code >= 400
+            )
+        ):
+            action = request.state.action or getattr(route, "name", "unknown")
+            status = getattr(request.state, "outcome", response.status_code)
+            await anyio.to_thread.run_sync(
+                ops.audit,
+                action,
+                status,
+                request.state.namespace,
+                request.state.token_id,
+            )
+        return response
 
-    def authorized_bearer(self) -> bool:
-        header = self.headers.get("Authorization", "")
-        if len(header) > 256 or not header.startswith("Bearer "):
-            return False
-        return hmac.compare_digest(header[7:], self.server.token)
-
-    def read_body(self) -> bytes | None:
-        if self.headers.get("Expect", "").lower() == "100-continue":
-            self.reply(417)
-            return None
-        raw_length = self.headers.get("Content-Length", "")
-        if not raw_length.isdecimal():
-            self.reply(411)
-            return None
-        length = int(raw_length)
-        if length > MAX_REQUEST_BYTES:
-            self.reply(413)
-            return None
-        try:
-            body = self.rfile.read(length)
-        except (TimeoutError, OSError):
-            self.reply(408)
-            return None
-        if len(body) != length:
-            self.reply(400)
-            return None
-        return body
-
-    def _run_with_capacity(self, fn) -> None:
-        if not self.server.capacity.acquire(blocking=False):
-            self.reply_json(429, {"error": "请求过于频繁，请稍后重试"})
-            return
-        try:
-            fn()
-        except Exception:
-            logging.exception("request failed")
-            self.reply_json(502, {"error": "上游 Mem0 服务暂不可用"})
-        finally:
-            self.server.capacity.release()
-
-    def do_GET(self) -> None:
-        parsed = urlparse(self.path)
-        path = parsed.path
-        if path == "/health":
-            self.reply(200)
-            return
-        if not self.check_host():
-            return
-        if path in ("/", "/index.html"):
-            self.reply(200, self.server.html_bytes, "text/html; charset=utf-8")
-            return
-        if path == "/vendor/marked.min.js" and self.server.marked_bytes:
-            self.reply(200, self.server.marked_bytes, "application/javascript; charset=utf-8")
-            return
-        if path == "/api/status":
-            def _handle():
-                status, body = fetch_upstream_health()
-                self.reply(status, body, "application/json; charset=utf-8")
-            self._run_with_capacity(_handle)
-            return
-        if path == "/api/mcp-info":
-            host = self.headers.get("Host", "mem0.83d.me").split(":", 1)[0] or "mem0.83d.me"
-            scheme = "https" if host == "mem0.83d.me" else "http"
-            self.reply_json(200, {
-                "endpoint": f"{scheme}://{host}/mcp",
-                "transport": "streamable-http",
-                "auth_type": "bearer",
-                "api_key": self.server.token,
-            })
-            return
-        if path == "/api/memories":
-            qs = parse_qs(parsed.query)
-            namespace = (qs.get("namespace") or ["personal"])[0]
+    def call(method: str, path: str, **kwargs: object) -> tuple[int, dict]:
+        with upstream.stream(method, path, **kwargs) as result:
+            body = bytearray()
+            for chunk in result.iter_bytes(CHUNK):
+                body.extend(chunk)
+                if len(body) > MAX_RESPONSE_BYTES:
+                    raise HTTPException(502, "oversized_response")
+            if not body:
+                return result.status_code, {}
             try:
-                limit = int((qs.get("limit") or ["100"])[0])
-            except ValueError:
-                self.reply_json(400, {"error": "无效的 limit 参数"})
-                return
-            limit = max(1, min(limit, 100))
+                parsed = json.loads(body)
+            except ValueError as exc:
+                raise HTTPException(502, "malformed_response") from exc
+            if not isinstance(parsed, dict):
+                raise HTTPException(502, "invalid_response")
+            return result.status_code, parsed
 
-            def _handle():
-                ok, res = call_mcp_tool("list_memories", {"namespace": namespace, "limit": limit})
-                if ok:
-                    self.reply_json(200, res)
-                else:
-                    self.reply_json(400, {"error": res})
-            self._run_with_capacity(_handle)
-            return
-        if path == "/mcp":
-            if not self.authorized_bearer():
-                self.reply(401)
-                return
-            self.reply(405)
-            return
-        self.reply(404)
-
-    def do_POST(self) -> None:
-        parsed = urlparse(self.path)
-        path = parsed.path
-        if not self.check_host():
-            return
-        if path == "/mcp":
-            if not self.authorized_bearer():
-                self.reply(401)
-                return
-            body = self.read_body()
-            if body is None:
-                return
-            self._run_with_capacity(lambda: self.forward_mcp(body))
-            return
-        if path in ("/api/memories", "/api/search"):
-            body = self.read_body()
-            if body is None:
-                return
-            try:
-                data = json.loads(body.decode("utf-8"))
-                if not isinstance(data, dict):
-                    raise ValueError("JSON body must be an object")
-            except Exception:
-                self.reply_json(400, {"error": "无效的 JSON 请求体"})
-                return
-
-            if path == "/api/memories":
-                namespace = str(data.get("namespace") or "personal")
-                text = str(data.get("text") or "")
-                infer = bool(data.get("infer", True))
-
-                def _handle():
-                    ok, res = call_mcp_tool("add_memory", {"namespace": namespace, "text": text, "infer": infer})
-                    if ok:
-                        self.reply_json(200, res)
-                    else:
-                        self.reply_json(400, {"error": res})
-                self._run_with_capacity(_handle)
-                return
-
-            if path == "/api/search":
-                namespace = str(data.get("namespace") or "personal")
-                query = str(data.get("query") or "")
-                try:
-                    limit = max(1, min(int(data.get("limit", 20)), 100))
-                except (TypeError, ValueError):
-                    self.reply_json(400, {"error": "无效的 limit 参数"})
-                    return
-
-                def _handle():
-                    ok, res = call_mcp_tool("search_memories", {"namespace": namespace, "query": query, "limit": limit})
-                    if ok:
-                        self.reply_json(200, res)
-                    else:
-                        self.reply_json(400, {"error": res})
-                self._run_with_capacity(_handle)
-                return
-        self.reply(404)
-
-    def do_PUT(self) -> None:
-        parsed = urlparse(self.path)
-        path = parsed.path
-        if not self.check_host():
-            return
-        if path.startswith("/api/memories/"):
-            memory_id = path[len("/api/memories/"):].strip("/")
-            body = self.read_body()
-            if body is None:
-                return
-            try:
-                data = json.loads(body.decode("utf-8"))
-                if not isinstance(data, dict):
-                    raise ValueError("JSON body must be an object")
-            except Exception:
-                self.reply_json(400, {"error": "无效的 JSON 请求体"})
-                return
-            namespace = str(data.get("namespace") or "personal")
-            text = str(data.get("text") or "")
-
-            def _handle():
-                ok, res = call_mcp_tool("update_memory", {"namespace": namespace, "memory_id": memory_id, "text": text})
-                if ok:
-                    self.reply_json(200, res)
-                else:
-                    self.reply_json(400, {"error": res})
-            self._run_with_capacity(_handle)
-            return
-        self.reply(404)
-
-    def do_DELETE(self) -> None:
-        parsed = urlparse(self.path)
-        path = parsed.path
-        if not self.check_host():
-            return
-        if path == "/mcp":
-            if not self.authorized_bearer():
-                self.reply(401)
-                return
-            self._run_with_capacity(lambda: self.forward_mcp(None))
-            return
-        if path.startswith("/api/memories/"):
-            memory_id = path[len("/api/memories/"):].strip("/")
-            qs = parse_qs(parsed.query)
-            namespace = (qs.get("namespace") or ["personal"])[0]
-
-            def _handle():
-                ok, res = call_mcp_tool("delete_memory", {"namespace": namespace, "memory_id": memory_id})
-                if ok:
-                    self.reply_json(200, res)
-                else:
-                    self.reply_json(400, {"error": res})
-            self._run_with_capacity(_handle)
-            return
-        self.reply(404)
-
-    def forward_mcp(self, body: bytes | None) -> None:
-        headers = {"Host": f"{UPSTREAM_HOST}:{UPSTREAM_PORT}"}
-        for name in ("Accept", "Content-Type", "Mcp-Session-Id", "MCP-Protocol-Version"):
-            if value := self.headers.get(name):
-                headers[name] = value
-        conn = http.client.HTTPConnection(UPSTREAM_HOST, UPSTREAM_PORT, timeout=UPSTREAM_TIMEOUT_SECONDS)
+    def inventory() -> dict | None:
         try:
-            conn.request(self.command, "/mcp", body=body, headers=headers)
-            response = conn.getresponse()
-            if response.getheader("Content-Type", "").lower().startswith("text/event-stream"):
-                logging.error("unsupported upstream streaming response")
-                self.reply(502)
-                return
-            payload = response.read(MAX_RESPONSE_BYTES + 1)
-            if len(payload) > MAX_RESPONSE_BYTES:
-                self.reply(502)
-                return
-            self.send_response(response.status)
-            for name in ("Content-Type", "Mcp-Session-Id", "X-MCP-Protocol-Version"):
-                if value := response.getheader(name):
-                    self.send_header(name, value)
-            self.send_header("Content-Length", str(len(payload)))
-            self.send_header("Cache-Control", "no-store")
-            self.end_headers()
-            if payload:
-                self.wfile.write(payload)
-        except (OSError, http.client.HTTPException):
-            logging.exception("MCP upstream unavailable")
-            self.reply(502)
-        finally:
-            conn.close()
+            status, stats = call(
+                "POST", "/internal/data/inventory", headers=internal, json={}
+            )
+            return stats if status == 200 else None
+        except (httpx.HTTPError, HTTPException) as exc:
+            logging.warning("inventory unavailable: %s", type(exc).__name__)
+            return None
+
+    @app.get("/health")
+    def health() -> dict:
+        return {"version": VERSION}
+
+    @app.get("/")
+    @app.get("/index.html")
+    def index() -> Response:
+        return Response(html, media_type="text/html")
+
+    if (DIST / "assets").is_dir():
+        app.mount("/assets", StaticFiles(directory=DIST / "assets"), name="assets")
+
+    @app.get("/api/status")
+    def status() -> Response:
+        code, data = call("GET", "/health")
+        return JSONResponse(data, status_code=200 if code == 503 else code)
+
+    @app.get("/api/mcp-info")
+    def info() -> dict:
+        return {
+            "endpoint": PUBLIC_URL + "/mcp",
+            "transport": "streamable-http",
+            "auth_type": "bearer",
+        }
+
+    @app.get("/api/providers")
+    def providers() -> Response:
+        code, data = call("GET", "/internal/providers", headers=internal)
+        return JSONResponse(data, status_code=code)
+
+    @app.post("/api/providers")
+    def configure(data: dict, request: Request) -> Response:
+        request.state.action = (
+            "providers.list" if data.get("action") == "list" else "providers.save"
+        )
+        code, result = call("POST", "/internal/providers", headers=internal, json=data)
+        return JSONResponse(result, status_code=code)
+
+    @app.get("/api/namespaces")
+    def namespaces() -> dict:
+        with writes:
+            stats = inventory()
+            return {
+                "namespaces": store.namespaces(stats),
+                "available": stats is not None,
+            }
+
+    @app.post("/api/namespaces")
+    def namespace_save(data: dict, request: Request) -> dict:
+        with writes:
+            result = store.put_namespace(data)
+            request.state.namespace = result["id"]
+            return result
+
+    @app.post("/api/namespaces/{name}/remove")
+    def namespace_remove(name: str, data: dict, request: Request) -> dict:
+        with writes:
+            if not NAMESPACE.fullmatch(name) or data.get("confirmation") != name:
+                raise ValueError("invalid_confirmation")
+            request.state.namespace = name
+            store.remove_namespace(name, name, inventory())
+            return {"removed": True}
+
+    @app.get("/api/tokens")
+    def tokens() -> dict:
+        return {"tokens": store.list_tokens()}
+
+    @app.post("/api/tokens", status_code=201)
+    def token_create(data: dict, request: Request) -> dict:
+        with writes:
+            result = store.create(data)
+            request.state.token_id = result["id"]
+            return result
+
+    @app.post("/api/tokens/{ident}/{action}")
+    def token_change(
+        ident: UUID, action: str, request: Request, data: dict | None = None
+    ) -> dict:
+        key = str(ident)
+        request.state.token_id = key
+        if action not in {"edit", "enable", "disable", "rotate"}:
+            raise HTTPException(404)
+        request.state.action = "token." + action
+        with writes:
+            if action == "rotate":
+                return store.rotate(key)
+            if action == "edit":
+                store.edit(key, data or {})
+            else:
+                store.set_disabled(key, action == "disable")
+            return {"ok": True}
+
+    @app.delete("/api/tokens/{ident}")
+    def token_revoke(ident: UUID, request: Request) -> Response:
+        request.state.token_id = str(ident)
+        return Response(status_code=204 if store.revoke(str(ident)) else 404)
+
+    @app.get("/api/audit")
+    def audit(before: int | None = None, action: str | None = None) -> dict:
+        if before is not None and not 0 < before < 2**63:
+            raise ValueError("invalid_cursor")
+        return ops.events(before, action)
+
+    @app.get("/api/exports")
+    def jobs() -> dict:
+        return {"jobs": ops.jobs()}
+
+    @app.post("/api/exports", status_code=202)
+    def export_create(data: dict) -> dict:
+        labels = {row["id"]: row["display_name"] for row in store.namespaces(None)}
+        return {"id": ops.enqueue(data, labels)}
+
+    @app.post("/api/exports/{ident}/retry", status_code=202)
+    def export_retry(ident: UUID) -> dict:
+        return {"id": ops.retry(str(ident))}
+
+    @app.get("/api/exports/{ident}/download")
+    def export_download(ident: UUID) -> Response:
+        result = ops.download(str(ident))
+        if not result:
+            raise HTTPException(404)
+        path, fmt = result
+        return FileResponse(
+            path, media_type=FORMATS[fmt], filename=f"muserecall-{ident}.{fmt}"
+        )
+
+    @app.get("/api/export")
+    def export(request: Request) -> Response:
+        # Delegated exports must name every permitted namespace. Never widen an
+        # ambiguous or empty selection to a full owner snapshot.
+        query = request.query_params
+        policy = request.state.policy
+        names = query.getlist("namespace")
+        if (
+            set(query) - {"all", "namespace", "format"}
+            or bool(names) == ("all" in query)
+            or ("all" in query and query.getlist("all") != ["1"])
+            or any(not NAMESPACE.fullmatch(ns) for ns in names)
+        ):
+            raise ValueError("invalid_scope")
+        with writes:
+            if policy:
+                policy = store.authenticate(request.headers["authorization"])
+                if (
+                    not policy
+                    or not names
+                    or not all(can_export(policy, n) for n in names)
+                ):
+                    raise PermissionError
+                for ns in names:
+                    store.ensure_active(ns)
+                store.record_use(policy["id"])
+            if len(names) == 1:
+                request.state.namespace = names[0]
+            msg = upstream.build_request(
+                "GET", "/internal/export", params=query.multi_items(), headers=internal
+            )
+            result = upstream.send(msg, stream=True)
+        if result.status_code != 200:
+            result.close()
+            return error(result.status_code, "export_failed")
+        headers = {
+            k: v
+            for k, v in result.headers.items()
+            if k in {"content-length", "content-type", "content-disposition"}
+        }
+        return StreamingResponse(
+            result.iter_bytes(CHUNK),
+            headers=headers,
+            background=BackgroundTask(result.close),
+        )
+
+    @app.post("/api/import")
+    def import_records(data: dict) -> Response:
+        records = data.get("records")
+        if not isinstance(records, list) or type(data.get("preview")) is not bool:
+            raise ValueError("invalid_batch")
+        with writes:
+            names = set()
+            for record in records:
+                if (
+                    not isinstance(record, dict)
+                    or not isinstance(record.get("namespace"), str)
+                    or not NAMESPACE.fullmatch(record["namespace"])
+                ):
+                    raise ValueError("invalid_record")
+                names.add(record["namespace"])
+            if not data["preview"]:
+                for name in names:
+                    store.ensure_active(name)
+            code, result = call(
+                "POST", "/internal/data/import", headers=internal, json=data
+            )
+            return JSONResponse(result, status_code=code)
+
+    def tool(request: Request, operation: str, args: dict) -> dict:
+        ns = args.setdefault("namespace", "personal")
+        if not isinstance(ns, str) or not NAMESPACE.fullmatch(ns):
+            raise ValueError("invalid_namespace")
+        request.state.namespace = ns
+        request.state.action = "admin." + operation
+        with writes:
+            if operation in {"add_memory", "update_memory", "delete_memory"}:
+                store.ensure_active(ns)
+            code, data = call(
+                "POST",
+                "/mcp",
+                headers={"Accept": "application/json, text/event-stream"},
+                json={
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": {"name": operation, "arguments": args},
+                },
+            )
+        result = data.get("result", {})
+        if code != 200 or not result or result.get("isError"):
+            raise HTTPException(400, "memory_operation_failed")
+        return result.get("structuredContent") or json.loads(
+            result["content"][0]["text"]
+        )
+
+    @app.get("/api/memories")
+    def memories(
+        request: Request, namespace: str = "personal", limit: int = 100
+    ) -> dict:
+        return tool(
+            request,
+            "list_memories",
+            {"namespace": namespace, "limit": max(1, min(100, limit))},
+        )
+
+    @app.post("/api/memories")
+    def add(request: Request, data: dict) -> dict:
+        return tool(request, "add_memory", data)
+
+    @app.post("/api/search")
+    def search(request: Request, data: dict) -> dict:
+        return tool(request, "search_memories", data)
+
+    @app.put("/api/memories/{ident}")
+    def edit(ident: UUID, request: Request, data: dict) -> dict:
+        return tool(request, "update_memory", data | {"memory_id": str(ident)})
+
+    @app.delete("/api/memories/{ident}")
+    def remove(ident: UUID, request: Request, namespace: str = "personal") -> dict:
+        return tool(
+            request, "delete_memory", {"memory_id": str(ident), "namespace": namespace}
+        )
+
+    @app.api_route("/mcp", methods=["POST", "DELETE"])
+    def mcp(request: Request, data: dict | None = None) -> Response:
+        headers = {
+            k: v
+            for k, v in request.headers.items()
+            if k in {"accept", "content-type", "mcp-session-id", "mcp-protocol-version"}
+        }
+        with writes:
+            policy = store.authenticate(request.headers["authorization"])
+            if not policy:
+                raise PermissionError
+            body = None
+            if request.method == "POST":
+                body = authorize(json.dumps(data, allow_nan=False).encode(), policy)
+                msg = json.loads(body)
+                if msg["method"] == "tools/call":
+                    ns = msg["params"]["arguments"]["namespace"]
+                    request.state.namespace = ns
+                    request.state.action = "mcp." + msg["params"]["name"]
+                    store.ensure_active(ns)
+                    store.record_use(policy["id"])
+            with upstream.stream(
+                request.method, "/mcp", headers=headers, content=body
+            ) as res:
+                if (
+                    res.headers.get("content-type", "")
+                    .lower()
+                    .startswith("text/event-stream")
+                ):
+                    return error(502, "unexpected_stream")
+                raw = bytearray()
+                for chunk in res.iter_bytes(CHUNK):
+                    raw.extend(chunk)
+                    if len(raw) > MAX_RESPONSE_BYTES:
+                        return error(502, "oversized_response")
+                payload = bytes(raw)
+                if res.status_code == 200 and payload:
+                    result = json.loads(payload)
+                    if "error" in result or result.get("result", {}).get("isError"):
+                        request.state.outcome = 400
+                    if data and data.get("method") == "tools/list":
+                        for item in result.get("result", {}).get("tools", []):
+                            props = item.get("inputSchema", {}).get("properties", {})
+                            if "namespace" in props:
+                                props["namespace"]["default"] = policy["default"]
+                            if "infer" in props:
+                                props["infer"]["default"] = False
+                        payload = json.dumps(result).encode()
+                return Response(
+                    payload,
+                    status_code=res.status_code,
+                    headers={
+                        k: v
+                        for k, v in res.headers.items()
+                        if k
+                        in {
+                            "content-type",
+                            "mcp-session-id",
+                            "mcp-protocol-version",
+                            "x-mcp-protocol-version",
+                        }
+                    },
+                )
+
+    return app
+
+
+class Gateway:
+    """Bind before serving so isolated tests can request an ephemeral port."""
+
+    def __init__(
+        self,
+        address: tuple[str, int],
+        admin: str,
+        html_bytes: bytes,
+        store: Store | None = None,
+    ):
+        app = create_app(admin, html_bytes, store or Store())
+        self.socket = socket.socket()
+        self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.socket.bind(address)
+        self.socket.listen(128)
+        self.server_address = self.socket.getsockname()
+        self.server_port = self.server_address[1]
+        self.server = uvicorn.Server(
+            uvicorn.Config(
+                app,
+                access_log=False,
+                proxy_headers=False,
+                limit_concurrency=MAX_CONNECTIONS,
+                ws="none",
+                timeout_graceful_shutdown=15,
+            )
+        )
+
+    def __enter__(self) -> Gateway:
+        return self
+
+    def serve_forever(self) -> None:
+        self.server.run(sockets=[self.socket])
+
+    def shutdown(self) -> None:
+        self.server.should_exit = True
+
+    def __exit__(self, *args: object) -> None:
+        self.shutdown()
+        self.socket.close()
 
 
 if __name__ == "__main__":
-    logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
-    html_bytes = WEB_UI_FILE.read_bytes()
-    marked_bytes = MARKED_JS_FILE.read_bytes() if MARKED_JS_FILE.is_file() else b""
-    with Gateway((LISTEN_HOST, LISTEN_PORT), load_or_create_token(), html_bytes, marked_bytes) as gateway:
-        logging.info("gateway + web UI ready on loopback port %d", LISTEN_PORT)
+    with Gateway(
+        (LISTEN_HOST, LISTEN_PORT),
+        os.environ["MUSERECALL_ADMIN_SECRET"],
+        (DIST / "index.html").read_bytes(),
+    ) as gateway:
         gateway.serve_forever()
