@@ -15,7 +15,17 @@ jobs:
         run: |
           version=$(sed -n 's/^VERSION = "\([^"]*\)"$/\1/p' gateway/gateway.py)
           test -n "$version"
-          grep -Fq "name=\"application-version\" content=\"$version\"" gateway/web_ui.html
+          grep -Fxq "APP_VERSION = \"$version\"" mcp-server/server.py
+          for package in gateway console; do
+            test "$(node -p "require('./$package/package.json').version")" = "$version"
+          done
+          for target in gateway engine; do
+            grep -Fxq "    image: muserecall-$target:$version" compose.yaml
+          done
+          for script in stdio_bridge wait_ready backup_engine restart_with_backup check_engine_restore; do
+            grep -Fq "$version" "mcp-server/$script.py"
+          done
+          grep -Fq "name=\"application-version\" content=\"$version\"" console/index.html
           for doc in PRODUCT_OVERVIEW.md ARCHITECTURE.md CHANGELOG.md; do
             grep -m1 -E '^#{1,2} .*([0-9]+\.){2}[0-9]+' "$doc" | grep -Fq "$version"
           done
@@ -23,3 +33,37 @@ jobs:
             test "$GITHUB_REF_NAME" = "v$version"
             git merge-base --is-ancestor HEAD "origin/$DEFAULT_BRANCH"
           fi
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: sudo apt-get update && sudo apt-get install -y zsh
+      - run: corepack enable && corepack prepare yarn@1.22.22 --activate
+      - run: yarn --cwd console install --frozen-lockfile --ignore-scripts --non-interactive
+      - run: yarn --cwd console lint
+      - run: yarn --cwd console test
+      - run: yarn --cwd console build
+      - run: python -m venv .venv && .venv/bin/python -m pip install -r mcp-server/requirements-test.lock
+      - run: RECALL_REPORT_DIR=reports .venv/bin/python -m pytest -q
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: local-acceptance
+          path: reports/acceptance.*
+      - run: node --test gateway/install.test.cjs
+      - run: node gateway/browser-check.cjs
+      - name: Build and smoke test isolated containers
+        shell: bash
+        run: |
+          set -euo pipefail
+          MUSERECALL_ADMIN_SECRET=$(openssl rand -hex 24)
+          export MUSERECALL_ADMIN_SECRET
+          export COMPOSE_PROJECT_NAME=recallcheck${GITHUB_RUN_ID}
+          trap 'docker compose down' EXIT
+          docker compose config -q
+          docker compose up -d --build --wait --wait-timeout 180
+          curl -fsS http://127.0.0.1:18765/health | python -c 'import json,sys; assert json.load(sys.stdin)["version"] == json.load(open("console/package.json"))["version"]'
+          test "$(curl -sS -o /dev/null -w '%{http_code}' http://127.0.0.1:18765/)" = 401
+          docker compose exec -T gateway test -s /app/licenses/console.txt

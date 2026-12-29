@@ -1,56 +1,35 @@
-"""Read-only MCP initialization and tool-discovery smoke test; never prints credentials."""
-
+"""Verify tool discovery using an explicitly supplied MCP credential."""
 import json
 import os
-import pathlib
-import subprocess
 import sys
-import urllib.request
-
-TOKEN_PATH = pathlib.Path("/opt/mem0-public-gateway/secret/token")
-REMOTE = os.getenv("MEM0_SMOKE_SSH_HOST", "").strip()
+from urllib.parse import urlsplit
+from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 
-def load_token():
-    if TOKEN_PATH.exists():
-        return TOKEN_PATH.read_text(encoding="ascii").strip()
-    if not REMOTE or REMOTE.startswith("-") or any(c.isspace() for c in REMOTE):
-        raise ValueError("Set MEM0_SMOKE_SSH_HOST to a trusted SSH destination")
-    process = subprocess.run(
-        ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", REMOTE,
-         "python3 -I -c 'from pathlib import Path; import sys; sys.stdout.write(Path(\"/opt/mem0-public-gateway/secret/token\").read_text().strip())'"],
-        check=True, capture_output=True, text=True, timeout=15,
-    )
-    return process.stdout
+class NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, *args: object, **kwargs: object) -> None:
+        return None
 
 
-def call(url, token, method, ident, session=None):
-    payload = {"jsonrpc": "2.0", "id": ident, "method": method,
-               "params": {"protocolVersion": "2025-03-26", "capabilities": {},
-                          "clientInfo": {"name": "gateway-smoke", "version": "1"}} if method == "initialize" else {}}
-    headers = {"Authorization": "Bearer " + token, "Content-Type": "application/json",
-               "Accept": "application/json, text/event-stream", "Host": "mem0.83d.me"}
-    if session:
-        headers["Mcp-Session-Id"] = session
-    request = urllib.request.Request(url, data=json.dumps(payload).encode(), headers=headers, method="POST")
-    with urllib.request.urlopen(request, timeout=30) as response:
-        result = json.load(response)
-        return response.status, response.headers.get("Mcp-Session-Id"), result
+def main(url: str) -> None:
+    dest = urlsplit(url)
+    if dest.scheme != 'https' and not (dest.scheme == 'http' and dest.hostname in {'127.0.0.1', 'localhost'}):
+        raise ValueError('Use HTTPS or loopback HTTP')
+    token = os.environ['MEM0_MCP_TOKEN']
+    headers = {'Authorization': 'Bearer ' + token, 'Content-Type': 'application/json',
+               'Accept': 'application/json, text/event-stream'}
+    opener = build_opener(NoRedirect)
+    for ident, method in enumerate(['initialize', 'tools/list'], start=1):
+        params = {'protocolVersion': '2025-03-26', 'capabilities': {},
+                  'clientInfo': {'name': 'muserecall-smoke', 'version': '1'}} if ident == 1 else {}
+        raw = json.dumps({'jsonrpc': '2.0', 'id': ident, 'method': method, 'params': params}).encode()
+        with opener.open(Request(url, data=raw, headers=headers), timeout=30) as response:
+            result = json.load(response)['result']
+    expected = {'add_memory', 'search_memories', 'list_memories', 'get_memory', 'update_memory', 'delete_memory'}
+    if {tool['name'] for tool in result['tools']} != expected:
+        raise RuntimeError('Unexpected tool list')
+    print('MCP initialized; all six tools discovered')
 
 
-def main():
-    url = sys.argv[1]
-    token = load_token()
-    status, session, initialized = call(url, token, "initialize", 1)
-    if status != 200 or "result" not in initialized:
-        raise RuntimeError("MCP initialization failed")
-    status, _, tools = call(url, token, "tools/list", 2, session)
-    names = {item["name"] for item in tools.get("result", {}).get("tools", [])}
-    expected = {"add_memory", "search_memories", "list_memories", "get_memory", "update_memory", "delete_memory"}
-    if status != 200 or not expected.issubset(names):
-        raise RuntimeError("MCP tool discovery failed")
-    print(f"authorized-mcp-ok status={status} tools={len(names)}")
-
-
-if __name__ == "__main__":
-    main()
+if __name__ == '__main__':
+    main(sys.argv[1])

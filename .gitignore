@@ -11,6 +11,17 @@ secrets/
 *.token
 token
 credentials.json
+providers.json
+exports/
+console/dist/
+*.tsbuildinfo
+reports/acceptance.*
+reports/release-*/
+*.checkpoint
+*.ready
+*.part
+.mem0-mcp/
+.ruff_cache/
 .claude/settings.local.json
 
 # Memory stores, backups and runtime artifacts

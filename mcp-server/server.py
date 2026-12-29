@@ -1,24 +1,21 @@
 """个人共享记忆 MCP，Python 3.11+，单进程启动：python server.py。
 
-运行依赖：mem0ai==2.2.1、mcp==1.30.0、ollama==0.6.1。
-测试另需 pytest；完整传递依赖由部署环境锁定，不在此安装。
+依赖由 requirements.lock 固定。聊天和向量服务使用 OpenAI 兼容接口。
+管理操作和 MCP 共享同一引擎锁，避免多个客户端同时打开本地向量库。
 
-接口已对照 mem0ai tag v2.2.1（94c3fe9f238f3dbf29c9ce98643bd71eb13077cd）：
-mem0/memory/main.py、configs/base.py、configs/vector_stores/qdrant.py、
-configs/llms/ollama.py、configs/embeddings/base.py、embeddings/ollama.py。
-MCP 接口对照 python-sdk tag v1.30.0 的 fastmcp/server.py、
-fastmcp/utilities/func_metadata.py 和 transport_security.py。
-
-namespace 是受信任 tailnet 内的逻辑分组，不是多租户授权边界。
+仅供本机网关调用。namespace 是逻辑分组，权限由对外网关执行。
 本文件不会读取旧 SQLite 数据，不提供 delete_all，不自动迁移旧服务。
 """
 
 from __future__ import annotations
 
+import base64
+import hmac
 import json
 import logging
 import math
 import os
+import re
 import sys
 import threading
 from collections.abc import Callable
@@ -32,7 +29,7 @@ from uuid import UUID
 # 必须先于任何 mem0 import；禁用事件、遥测向量库和远程营销提示。
 os.environ["MEM0_TELEMETRY"] = "false"
 os.environ["MEM0_TELEMETRY_SAMPLE_RATE"] = "0"
-os.environ["MEM0_DIR"] = "/opt/mem0-mcp/data"
+os.environ.setdefault("MEM0_DIR", str(Path.home() / '.mem0-mcp' / 'data'))
 
 import anyio
 import httpx
@@ -43,17 +40,35 @@ from mcp.types import CallToolResult, TextContent, ToolAnnotations
 from pydantic import AfterValidator, BaseModel, ConfigDict, Field, ValidationError
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
+from snapshot import FORMATS, download, snapshot
+import inventory
+import providers
+import transfer
 
-APP_VERSION = "0.2.0-h2-cloud"
+APP_VERSION = "0.5.0-rc2"
 MEM0_VERSION = "2.2.1"
 MCP_VERSION = "1.30.0"
-LLM_BASE_URL = os.environ.get("MEM0_LLM_BASE_URL", "https://api.niuwoai.com/v1").rstrip("/")
-LLM_MODEL = os.environ.get("MEM0_LLM_MODEL", "someim-auto-flash")
+LLM_BASE_URL = os.environ.get("MEM0_LLM_BASE_URL", "").rstrip("/")
+LLM_MODEL = os.environ.get("MEM0_LLM_MODEL", "").strip()
 LLM_API_KEY = os.environ.get("MEM0_LLM_API_KEY", "").strip()
-EMBEDDING_BASE_URL = os.environ.get("MEM0_EMBED_BASE_URL", "https://hub.tsingfly.com/v1").rstrip("/")
-EMBEDDING_MODEL = os.environ.get("MEM0_EMBED_MODEL", "BAAI/bge-m3")
+EMBEDDING_BASE_URL = os.environ.get("MEM0_EMBED_BASE_URL", "").rstrip("/")
+EMBEDDING_MODEL = os.environ.get("MEM0_EMBED_MODEL", "").strip()
 EMBEDDING_API_KEY = os.environ.get("MEM0_EMBED_API_KEY", "").strip()
-DATA_DIR = Path("/opt/mem0-mcp/data")
+DATA_DIR = Path(os.environ['MEM0_DIR']).expanduser().resolve()
+PROVIDER_FILE = Path(os.environ.get('MUSERECALL_PROVIDER_FILE', DATA_DIR.parent / 'providers.json'))
+
+
+def environment_models() -> dict:
+    return {
+        'chat': dict(provider='compatible', base=LLM_BASE_URL, model=LLM_MODEL, key=LLM_API_KEY),
+        'embedding': dict(provider='compatible', base=EMBEDDING_BASE_URL, model=EMBEDDING_MODEL, key=EMBEDDING_API_KEY),
+    }
+
+
+def configured_models() -> dict:
+    return providers.load(PROVIDER_FILE) if PROVIDER_FILE.exists() else environment_models()
+
+
 QDRANT_PATH = DATA_DIR / "qdrant"
 HISTORY_PATH = DATA_DIR / "history.db"
 COLLECTION_NAME = "mem0_mcp"
@@ -74,18 +89,13 @@ LLM_INSTRUCTIONS = "记忆正文必须使用新消息的原始语言。中文输
 PROBE_TEXT = "Mem0 MCP readiness probe."
 NAMESPACE_PATTERN = r"^[a-z0-9][a-z0-9._-]{0,63}$"
 LOOPBACK_HOSTS = ("localhost", "127.0.0.1", "[::1]")
-TAILNET_HOST = "h2.broadbill-mine.ts.net"
 ALLOWED_HOSTS = (
     *LOOPBACK_HOSTS,
     *(f"{host}:{PORT}" for host in LOOPBACK_HOSTS),
-    TAILNET_HOST,
-    f"{TAILNET_HOST}:8443",
 )
 ALLOWED_ORIGINS = (
     *(f"{scheme}://{host}" for scheme in ("http", "https") for host in LOOPBACK_HOSTS),
     *(f"{scheme}://{host}:{PORT}" for scheme in ("http", "https") for host in LOOPBACK_HOSTS),
-    f"https://{TAILNET_HOST}",
-    f"https://{TAILNET_HOST}:8443",
 )
 
 # 所有公开消息集中在此，不插入参数、记忆、底层异常或模型输出。
@@ -260,24 +270,26 @@ def embedding_dimensions(payload: object) -> int:
     return len(vector)
 
 
-def probe_models() -> int:
+def probe_models(settings: dict | None = None) -> int:
     """固定无隐私探针；确认远端 Embedding 与 LLM API 可用。"""
-    if not LLM_API_KEY or not EMBEDDING_API_KEY:
-        raise ValueError("missing API key")
+    settings = settings or environment_models()
+    chat, embed = settings['chat'], settings['embedding']
+    if not all(x[k] for x in (chat, embed) for k in ('key', 'base', 'model')):
+        raise ValueError("missing chat or embedding configuration")
     with httpx.Client(timeout=API_TIMEOUT_SECONDS, trust_env=False) as client:
         response = client.post(
-            f"{EMBEDDING_BASE_URL}/embeddings",
-            headers={"Authorization": f"Bearer {EMBEDDING_API_KEY}"},
-            json={"model": EMBEDDING_MODEL, "input": PROBE_TEXT},
+            embed['base'] + '/embeddings',
+            headers={'Authorization': 'Bearer ' + embed['key']},
+            json={'model': embed['model'], 'input': PROBE_TEXT},
         )
         response.raise_for_status()
         dimensions = embedding_dimensions(response.json())
 
         response = client.post(
-            f"{LLM_BASE_URL}/chat/completions",
-            headers={"Authorization": f"Bearer {LLM_API_KEY}"},
+            chat['base'] + '/chat/completions',
+            headers={'Authorization': 'Bearer ' + chat['key']},
             json={
-                "model": LLM_MODEL,
+                'model': chat['model'],
                 "messages": [
                     {"role": "system", "content": "Return JSON with an empty facts list."},
                     {"role": "user", "content": "No personal information is present."},
@@ -295,7 +307,8 @@ def probe_models() -> int:
         return dimensions
 
 
-def memory_config(dimensions: int) -> dict[str, object]:
+def memory_config(dimensions: int, settings: dict | None = None) -> dict[str, object]:
+    settings = settings or environment_models()
     if type(dimensions) is not int or not 1 <= dimensions <= MAX_EMBEDDING_DIMENSIONS:
         raise ValueError("invalid embedding dimensions")
     return {
@@ -309,33 +322,34 @@ def memory_config(dimensions: int) -> dict[str, object]:
         "history_db_path": str(HISTORY_PATH),
         "custom_instructions": LLM_INSTRUCTIONS,
         "llm": {"provider": "openai", "config": {
-            "model": LLM_MODEL,
-            "api_key": LLM_API_KEY,
-            "openai_base_url": LLM_BASE_URL,
+            "model": settings['chat']['model'],
+            "api_key": settings['chat']['key'],
+            "openai_base_url": settings['chat']['base'],
             "temperature": 0.0,
             "max_tokens": MAX_LLM_OUTPUT_TOKENS,
         }},
         "embedder": {"provider": "openai", "config": {
-            "model": EMBEDDING_MODEL,
-            "api_key": EMBEDDING_API_KEY,
-            "openai_base_url": EMBEDDING_BASE_URL,
+            "model": settings['embedding']['model'],
+            "api_key": settings['embedding']['key'],
+            "openai_base_url": settings['embedding']['base'],
         }},
     }
 
 
-def build_engine() -> ReadyEngine:
+def build_engine(settings: dict | None = None, dimensions: int | None = None) -> ReadyEngine:
     """只在主进程启动一次；不在每个 stateless MCP 请求的 lifespan 创建引擎。"""
     for distribution, expected in (("mem0ai", MEM0_VERSION), ("mcp", MCP_VERSION)):
         if version(distribution) != expected:
             raise RuntimeError("unsupported dependency version")
-    dimensions = probe_models()
+    settings = settings or configured_models()
+    dimensions = dimensions or probe_models(settings)
     DATA_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
     from mem0 import Memory
     from mem0.configs.base import MemoryConfig
 
     # 导入后的第三方 logger 也必须受隐私日志策略约束。
     configure_private_logging()
-    config = MemoryConfig(**memory_config(dimensions))
+    config = MemoryConfig(**memory_config(dimensions, settings))
     engine = Memory(config=config)
 
     def close() -> None:
@@ -364,6 +378,41 @@ class MemoryService:
         self._lock = threading.Lock()
         self._resource: ReadyEngine | None = None
         self._last_operation_ok: bool | None = None
+        self.settings = environment_models()
+        self._configuration_lock = threading.Lock()
+
+    def configure(self, data: dict) -> dict:
+        with self._configuration_lock:
+            settings = {name: providers.resolve(data.get(name), self.settings[name]) for name in providers.SLOTS}
+            previous, requested = self.settings['embedding'], settings['embedding']
+            changed = any(previous[key] != requested[key] for key in ('base', 'model'))
+            if changed and QDRANT_PATH.exists() and self._resource is None:
+                raise providers.ConfigurationError('embedding_locked')
+            dimensions = probe_models(settings)
+            with self._lock:
+                resource = self._resource
+                if resource is None:
+                    candidate = build_engine(settings, dimensions)
+                    try:
+                        providers.persist(PROVIDER_FILE, settings)
+                    except Exception:
+                        candidate.close()
+                        raise
+                    self._resource = candidate
+                else:
+                    from mem0.configs.base import MemoryConfig
+                    from mem0.utils.factory import EmbedderFactory, LlmFactory
+                    engine = resource.engine
+                    if resource.embedding_dimensions != dimensions or (changed and engine.vector_store.client.count(
+                            engine.vector_store.collection_name, exact=True).count):
+                        raise providers.ConfigurationError('embedding_locked')
+                    config = MemoryConfig(**memory_config(dimensions, settings))
+                    llm = LlmFactory.create(config.llm.provider, config.llm.config)
+                    embed = EmbedderFactory.create(config.embedder.provider, config.embedder.config, config.vector_store.config)
+                    providers.persist(PROVIDER_FILE, settings)
+                    engine.config, engine.llm, engine.embedding_model = config, llm, embed
+                self.settings = settings
+            return providers.public(settings)
 
     def start(self) -> None:
         with self._lock:
@@ -385,6 +434,33 @@ class MemoryService:
                     log_event("engine_close_failed")
                     raise PublicToolError("operation_failed") from None
 
+    def manage_data(self, action: str, data: dict) -> Response:
+        # A single engine owns embedded Qdrant. Read consistent snapshots under
+        # the same lock as writes, then release it before streaming the file.
+        with self._lock:
+            if self._resource is None:
+                return Response(status_code=503)
+            engine = self._resource.engine
+            if action == 'inventory':
+                return JSONResponse(inventory.scan(engine.vector_store, USER_ID_PREFIX, NAMESPACE_PATTERN))
+            if action == 'import':
+                if not isinstance(data.get('records'), list) or type(data.get('preview')) is not bool:
+                    return Response(status_code=400)
+                return JSONResponse(transfer.ingest(engine, data['records'], data['preview'],
+                                                     USER_ID_PREFIX, NAMESPACE_PATTERN))
+            fmt = data['format']
+            file = transfer.generate(engine.vector_store, set(data['namespaces']), fmt,
+                                     set(data['fields']), data['labels'], USER_ID_PREFIX, NAMESPACE_PATTERN)
+            file.seek(0, 2)
+        return download(file, fmt)
+
+    def export(self, selected: set[str], fmt: str) -> Response:
+        with self._lock:
+            if self._resource is None:
+                return Response(status_code=503)
+            file = snapshot(self._resource.engine.vector_store, selected, fmt, USER_ID_PREFIX, NAMESPACE_PATTERN)
+        return download(file, fmt)
+
     def health(self) -> dict[str, object]:
         # 引擎繁忙时健康检查不等待长时间的 LLM 调用；只读取不可变的启动状态。
         resource = self._resource
@@ -393,9 +469,9 @@ class MemoryService:
             "app_version": APP_VERSION,
             "ready": ready,
             "engine": {"provider": "mem0", "version": MEM0_VERSION, "ready": ready},
-            "llm": {"provider": "openai", "model": LLM_MODEL, "ready": ready},
+            "llm": {"provider": self.settings['chat']['provider'], "model": self.settings['chat']['model'], "ready": ready},
             "embedding": {
-                "provider": "openai", "model": EMBEDDING_MODEL, "ready": ready,
+                "provider": self.settings['embedding']['provider'], "model": self.settings['embedding']['model'], "ready": ready,
                 "dimensions": resource.embedding_dimensions if resource else None,
             },
             "last_operation_ok": self._last_operation_ok,
@@ -502,8 +578,8 @@ def security_settings() -> TransportSecuritySettings:
 
 def create_server(service: MemoryService) -> FastMCP:
     mcp = PrivateFastMCP(
-        "mem0-personal-memory",
-        instructions="共享个人记忆。默认 personal；显式 namespace 可按项目分组。namespace 不提供用户授权隔离。",
+        "MuseRecall",
+        instructions="Omit namespace for your token default. Access depends on namespace permissions. Use infer=false for restricted writes.",
         host=HOST, port=PORT, streamable_http_path="/mcp", debug=False,
         json_response=True, stateless_http=True, log_level="ERROR",
         max_request_body_size=MAX_REQUEST_BYTES,
@@ -558,6 +634,79 @@ def create_server(service: MemoryService) -> FastMCP:
 
     guard = TransportSecurityMiddleware(security_settings())
 
+    @mcp.custom_route('/live', methods=['GET'])
+    async def live(request: Request) -> Response:
+        return Response(status_code=200)
+
+    async def require_admin(request: Request) -> Response | None:
+        rejected = await guard.validate_request(request)
+        if rejected is not None:
+            return rejected
+        expected = os.getenv('MUSERECALL_ADMIN_SECRET', '')
+        basic = b'Basic ' + base64.b64encode(('admin:' + expected).encode())
+        if not expected or not hmac.compare_digest(request.headers.get('X-Admin', '').encode(), basic):
+            return Response(status_code=401)
+        return None
+
+    @mcp.custom_route('/internal/providers', methods=['GET', 'POST'])
+    async def provider_api(request: Request) -> Response:
+        if (rejected := await require_admin(request)) is not None:
+            return rejected
+        if request.method == 'GET':
+            return JSONResponse(providers.public(service.settings))
+        try:
+            data = await request.json()
+            if not isinstance(data, dict):
+                raise providers.ConfigurationError('invalid_input')
+            if data.get('action') == 'list' and data.get('slot') in providers.SLOTS:
+                def load() -> list[str]:
+                    return providers.catalog(providers.resolve(data, service.settings[data['slot']], listing=True))
+                return JSONResponse({'models': await anyio.to_thread.run_sync(load)})
+            if data.get('action') == 'save':
+                return JSONResponse(await anyio.to_thread.run_sync(service.configure, data))
+            raise providers.ConfigurationError('invalid_input')
+        except providers.ConfigurationError as exc:
+            return JSONResponse({'error': str(exc)}, status_code=400)
+        except Exception as exc:
+            log_event('provider_request_failed', type(exc).__name__)
+            return JSONResponse({'error': 'provider_failed'}, status_code=502)
+
+    @mcp.custom_route('/internal/data/{action}', methods=['POST'])
+    async def data_api(request: Request) -> Response:
+        if (rejected := await require_admin(request)) is not None:
+            return rejected
+        action = request.path_params['action']
+        if action not in {'inventory', 'import', 'generate'}:
+            return Response(status_code=404)
+        try:
+            data = await request.json()
+            if not isinstance(data, dict):
+                return Response(status_code=400)
+            if action == 'generate' and data.get('format') not in FORMATS:
+                return Response(status_code=400)
+            return await anyio.to_thread.run_sync(service.manage_data, action, data)
+        except (ValueError, KeyError, TypeError) as exc:
+            log_event('data_input_error', type(exc).__name__)
+            return JSONResponse({'error': 'invalid_data'}, status_code=400)
+        except Exception as exc:
+            log_event('data_operation_failed', type(exc).__name__)
+            return JSONResponse({'error': 'data_failed'}, status_code=502)
+
+    @mcp.custom_route('/internal/export', methods=['GET'])
+    async def export(request: Request) -> Response:
+        rejected = await require_admin(request)
+        if rejected is not None:
+            return rejected
+        query = request.query_params
+        names = set(query.getlist('namespace'))
+        fmt = query.get('format', 'json')
+        if (fmt not in {'json', 'jsonl', 'md'} or any(not re.fullmatch(NAMESPACE_PATTERN, n) for n in names)
+                or set(query) - {'namespace', 'format', 'all'}
+                or ('all' in query and query.get('all') != '1')
+                or bool(names) == ('all' in query)):
+            return Response(status_code=400)
+        return await anyio.to_thread.run_sync(service.export, names, fmt)
+
     @mcp.custom_route("/health", methods=["GET"])
     async def health(request: Request) -> Response:
         # SDK 的 transport guard 只包 /mcp，自定义健康路由也应用同一精确白名单。
@@ -576,7 +725,12 @@ def main() -> int:
     service = MemoryService()
     exit_code = 0
     try:
-        service.start()
+        service.settings = configured_models()
+        if all(slot['base'] and slot['model'] and slot['key'] for slot in service.settings.values()):
+            try:
+                service.start()
+            except PublicToolError:
+                log_event('waiting_for_valid_provider_config')
         mcp = create_server(service)
         mcp.run(transport="streamable-http")
     except KeyboardInterrupt:

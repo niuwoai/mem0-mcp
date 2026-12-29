@@ -14,7 +14,7 @@ from qdrant_client import QdrantClient
 BACKUPS = Path('/opt/mem0-mcp/backups').resolve()
 backup = Path(sys.argv[1]).resolve()
 seed = json.loads(Path(sys.argv[2]).read_text(encoding='utf-8'))
-if backup.parent != BACKUPS or not backup.name.startswith('engine-0.1.0-rc3-'):
+if backup.parent != BACKUPS or not backup.name.startswith(('engine-0.1.0-rc3-', 'engine-0.4.0-rc1-', 'engine-0.5.0-rc1-', 'engine-0.5.0-rc2-')):
     raise SystemExit('Snapshot must belong to this deployment backup directory')
 if seed.get('phase_status') != 'passed' or seed.get('overall_status') != 'awaiting_restart':
     raise SystemExit('Only a successful isolated seed report can be used')

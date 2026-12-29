@@ -1,0 +1,51 @@
+name: muserecall
+services:
+  gateway:
+    image: muserecall-gateway:0.5.0-rc2
+    build: {context: ., target: gateway}
+    extra_hosts: ['host.docker.internal:host-gateway']
+    ports: ['127.0.0.1:18765:18765']
+    environment:
+      MUSERECALL_ADMIN_SECRET: ${MUSERECALL_ADMIN_SECRET:?set a random dashboard secret}
+      MUSERECALL_URL: ${MUSERECALL_URL:-http://127.0.0.1:18765}
+      MUSERECALL_BIND: 0.0.0.0
+      MUSERECALL_STATE: /state/store
+    volumes: ['access:/state']
+    mem_limit: 256m
+    cpus: 1
+    restart: unless-stopped
+    healthcheck:
+      test: ['CMD', 'python', '-c', "import urllib.request; urllib.request.urlopen('http://127.0.0.1:18765/health', timeout=3)"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+  engine:
+    image: muserecall-engine:0.5.0-rc2
+    build: {context: ., target: engine}
+    network_mode: service:gateway
+    depends_on:
+      gateway: {condition: service_healthy, restart: true}
+    environment:
+      MEM0_DIR: /state/store
+      MUSERECALL_PROVIDER_KEY: ${MUSERECALL_PROVIDER_KEY:-}
+      MUSERECALL_ADMIN_SECRET: ${MUSERECALL_ADMIN_SECRET:?set a random dashboard secret}
+      MUSERECALL_LOCAL_BASES: ${MUSERECALL_LOCAL_BASES:-}
+      MEM0_LLM_BASE_URL: ${MEM0_LLM_BASE_URL:-}
+      MEM0_LLM_MODEL: ${MEM0_LLM_MODEL:-}
+      MEM0_LLM_API_KEY: ${MEM0_LLM_API_KEY:-}
+      MEM0_EMBED_BASE_URL: ${MEM0_EMBED_BASE_URL:-}
+      MEM0_EMBED_MODEL: ${MEM0_EMBED_MODEL:-}
+      MEM0_EMBED_API_KEY: ${MEM0_EMBED_API_KEY:-}
+    volumes: ['memory:/state']
+    mem_limit: 2g
+    cpus: 2
+    restart: unless-stopped
+    healthcheck:
+      test: ['CMD', 'python', '-c', "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8765/live', timeout=3)"]
+      interval: 10s
+      timeout: 5s
+      start_period: 240s
+      retries: 5
+volumes:
+  access:
+  memory:

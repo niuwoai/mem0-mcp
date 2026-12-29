@@ -8,7 +8,7 @@ for attempt in range(900):
     try:
         with urllib.request.urlopen('http://127.0.0.1:8765/health', timeout=5) as response:
             health = json.load(response)
-        if health.get('ready') and health.get('app_version') == '0.1.0-rc3':
+        if health.get('ready') and health.get('app_version') == '0.5.0-rc2':
             print(json.dumps(health))
             break
     except OSError:

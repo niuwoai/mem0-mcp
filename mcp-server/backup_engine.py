@@ -5,14 +5,13 @@ from pathlib import Path
 import shutil
 import sqlite3
 import subprocess
-import sys
 import time
 
 ROOT = Path('/opt/mem0-mcp')
 state = subprocess.run(['systemctl', 'is-active', 'mem0-mcp.service'], capture_output=True, text=True, timeout=15)
 if state.stdout.strip() in {'active', 'activating', 'reloading', 'deactivating'}:
     raise SystemExit('Refusing backup: stop mem0-mcp.service before copying embedded Qdrant files')
-backup = ROOT / 'backups' / time.strftime('engine-0.1.0-rc3-%Y%m%dT%H%M%S')
+backup = ROOT / 'backups' / time.strftime('engine-0.5.0-rc2-%Y%m%dT%H%M%S')
 backup.mkdir(mode=0o700, exist_ok=False)
 shutil.copytree(ROOT / 'data', backup / 'data')
 shutil.copytree(ROOT / 'app', backup / 'app', ignore=shutil.ignore_patterns('__pycache__'))
